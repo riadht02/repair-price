@@ -1,0 +1,237 @@
+/* Station M — Counter workstation. Loaded after the shared app styles. */
+@media screen {
+  :root {
+    --counter-paper: #f3f5f8;
+    --counter-border: #dce3ed;
+    --counter-quiet: #496079;
+  }
+  html, body { background: var(--counter-paper); }
+  .topbar { box-shadow: none; }
+  .topbar-inner { min-height: 64px; }
+  .nav-tabs { background: #edf1f7; }
+  .nav-tab.active { box-shadow: 0 1px 3px #081b3e20; }
+  .topbar :is(select, button) { min-height: 36px; }
+  #clientModeBtn { border-radius: 9px; }
+  #view-search .search-hero {
+    padding: 0;
+    border-radius: 18px;
+    background: white;
+    border-color: var(--counter-border);
+    box-shadow: 0 3px 14px #081b3e0a;
+    margin-bottom: 16px;
+  }
+  .counter-heading {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+    border-radius: 17px 17px 0 0;
+    background: linear-gradient(104deg, #102c51, #183d63);
+    border-bottom: 3px solid #e8ad41;
+    padding: 17px 24px 16px;
+    color: #fff;
+  }
+  .counter-kicker {
+    font: 700 10px/1.3 var(--font-mono);
+    color: #ffce75;
+    letter-spacing: .12em;
+  }
+  .counter-kicker span { padding-inline: .35em; }
+  .counter-heading h1 {
+    margin: 3px 0 0;
+    font-size: clamp(24px, 3vw, 35px);
+    line-height: 1.05;
+    letter-spacing: -.035em;
+  }
+  .counter-shortcut {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: #ebf2fa;
+    white-space: nowrap;
+  }
+  .counter-shortcut kbd {
+    border: 1px solid #ffffff50;
+    border-radius: 6px;
+    min-width: 24px;
+    padding: 1px 6px;
+    text-align: center;
+    font: 700 13px/1.55 var(--font-mono);
+  }
+  .search-command { padding: 18px 24px; gap: 8px; }
+  .counter-step {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    font-size: 14px;
+    font-weight: 800;
+    color: #172f4e;
+  }
+  .counter-step span {
+    display: grid;
+    place-items: center;
+    width: 25px;
+    height: 22px;
+    background: #edf3fa;
+    color: #2e5279;
+    border-radius: 5px;
+    font: 700 11px/1 var(--font-mono);
+  }
+  .counter-step-part { margin-top: 9px; }
+  #view-search .command-bar-row { gap: 8px; }
+  #view-search .command-bar-row .autocomplete-wrap { min-width: 0; }
+  #searchInput {
+    height: 50px;
+    background: #f6f8fc;
+    border-radius: 10px;
+    border-color: #b6c8dc;
+    font-size: 16px;
+  }
+  #searchInput::placeholder { color: #526882; }
+  #searchSubmitBtn, #usbDetectBtn, #toggleFiltersBtn {
+    height: 50px;
+    border-radius: 10px;
+    white-space: nowrap;
+  }
+  #searchSubmitBtn { background: #214f79; border-color: #214f79; }
+  #searchSubmitBtn:hover { background: #173c60; }
+  #searchSubmitBtn span { margin-left: .4em; }
+  #usbDetectBtn, #toggleFiltersBtn { background: white; border: 1px solid #b6c8dc; }
+  #partRadios {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    align-items: stretch;
+    width: 100%;
+    gap: 8px;
+    overflow: visible;
+  }
+  #partRadios .part-radio-label {
+    min-width: 0;
+    min-height: 55px;
+    padding: 7px 8px;
+    border-radius: 10px;
+    gap: 7px;
+    color: #213e5c;
+    border: 1px solid var(--counter-border);
+    background: #f8fafc;
+  }
+  #partRadios .part-radio-label:hover { border-color: #6484a6; }
+  #partRadios .part-radio-label.checked {
+    background: #e8f1fb;
+    border-color: #376a9d;
+    box-shadow: inset 0 0 0 1px #376a9d;
+    color: #153f68;
+  }
+  #partRadios .part-radio-label:focus-within { outline: 2px solid #285a90; outline-offset: 3px; }
+  #partRadios .part-radio-title { white-space: normal; font-size: 13px; overflow-wrap: anywhere; }
+  #partRadios .part-thumb-wrap {
+    width: 32px;
+    height: 32px;
+    border: 0;
+    box-shadow: none;
+    border-radius: 7px;
+    overflow: visible;
+  }
+  #partRadios .checked .part-check-dot {
+    display: grid !important;
+    place-items: center;
+    position: absolute;
+    top: -4px;
+    right: -3px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #214f79;
+    color: #fff;
+    font: 700 10px/1 var(--font-sans);
+  }
+  .search-hero .quick-rows {
+    margin: 0;
+    padding: 9px 24px 11px;
+    background: #f6f8fc;
+    border-top: 1px solid var(--counter-border);
+    border-radius: 0 0 17px 17px;
+  }
+  .search-hero .quick-rows .chip-label { color: #496079; letter-spacing: 0; }
+  .search-hero #usbDeviceBanner { margin: 0 24px 14px; }
+  .counter-empty {
+    display: flex;
+    gap: 16px;
+    align-items: center;
+    text-align: left;
+    background: #ffffffb8;
+    border: 1px dashed #bdcce0;
+    border-radius: 14px;
+    padding: 20px 24px !important;
+  }
+  .counter-empty h2 { font-size: 17px; }
+  .counter-empty p { color: var(--counter-quiet); }
+  .counter-empty-icon {
+    flex: 0 0 42px;
+    height: 42px;
+    display: grid;
+    place-items: center;
+    border-radius: 10px;
+    background: #e7eef8;
+    color: #244e78;
+  }
+  .counter-empty-icon svg { width: 23px; height: 23px; }
+  #streamBar { margin-bottom: 14px; border-color: var(--counter-border); }
+  #streamBar .stream-query-label { font: 800 17px/1.25 var(--font-sans); overflow-wrap: anywhere; }
+  #streamBar #copyQuoteBtn { min-height: 38px; }
+  .tiers-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+    align-items: stretch;
+    gap: 12px;
+  }
+  .tier-card { padding: 15px; border: 1px solid var(--counter-border); border-radius: 13px; gap: 10px; min-width: 0; }
+  .tier-card.tier-recommended { background: #fbfcff; border: 1px solid #527aa4; box-shadow: inset 0 3px 0 #527aa4; }
+  .tier-head { flex-wrap: wrap; flex: 1 0 auto; gap: 7px; }
+  .tier-head-badges { flex-flow: row wrap; justify-content: flex-start; }
+  .tier-title { font-size: 17px; }
+  .tier-desc { font-size: 13px; }
+  .client-price-box, .tier-recommended .client-price-box {
+    background: #edf3fa;
+    border: 1px solid #dfe8f3;
+    box-shadow: none;
+    border-radius: 9px;
+    min-width: 0;
+    padding: 12px;
+  }
+  .tier-recommended .client-price-box { background: #e3eefb; }
+  .client-price-box .client-price-val {
+    color: #112e50;
+    font: 800 clamp(32px, 4vw, 48px)/1 var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -.045em;
+    overflow-wrap: anywhere;
+  }
+  .client-price-box .client-price-label { color: #365b7f; }
+  .client-price-box .client-price-sub { color: var(--counter-quiet); }
+  .tier-add-cart-btn { min-height: 42px; border-radius: 8px; }
+  .tech-details > summary { min-height: 30px; padding: 6px 1px; }
+  body.client-mode .tier-add-cart-btn { display: none; }
+  body.client-mode .tiers-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); }
+  body.client-mode .client-price-box .client-price-val { color: #112e50; font-size: clamp(42px, 6vw, 74px); }
+  @media (max-width: 760px) {
+    .counter-heading { padding: 14px 15px 13px; }
+    .counter-shortcut { display: none; }
+    .search-command { padding: 14px 15px; }
+    #partRadios { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .search-hero .quick-rows { padding-inline: 15px; }
+    .search-hero #usbDeviceBanner { margin-inline: 15px; }
+    .counter-empty { padding: 14px !important; }
+    #streamBar #streamStatusPill { display: inline-flex; }
+  }
+  @media (max-width: 425px) {
+    #partRadios { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #view-search .command-bar-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #view-search .command-bar-row .autocomplete-wrap, #searchSubmitBtn { grid-column: 1 / -1; }
+    #usbDetectBtn, #toggleFiltersBtn { justify-content: center; min-width: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .price-updated, .repair-cart-panel.pulse { animation: none; }
+  }
+}

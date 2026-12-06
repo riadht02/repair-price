@@ -304,8 +304,8 @@ function startSearch(query, { forceRefresh = false } = {}) {
 
   $("#resultsContainer").innerHTML = `
     <div class="empty-state compact-empty">
-      <h2>Interrogation parallèle des fournisseurs…</h2>
-      <p>Les tarifs s'affichent dès la première réponse fournisseur et s'affinent automatiquement.</p>
+      <h2>Recherche des tarifs…</h2>
+      <p>Les premiers prix s'affichent dès qu’un fournisseur répond.</p>
     </div>
   `;
 
@@ -3779,7 +3779,7 @@ async function loadQuickAccess() {
     if (!Array.isArray(items) || items.length === 0) return;
 
     const hasRealStats = items.some((it) => !it.is_default && it.search_count > 0);
-    const labelText = hasRealStats ? "Top 5 (90 derniers jours) :" : "Accès rapide (Top 5 · 90 j) :";
+    const labelText = hasRealStats ? "Recherches fréquentes" : "Accès rapide";
     row.innerHTML =
       `<span class="chip-label">${labelText}</span>` +
       items
