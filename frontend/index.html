@@ -1,0 +1,839 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Station M — Devis Rapide Réparation</title>
+  <meta name="description" content="Calculateur comptoir Station M — Devis réparation smartphone en temps réel sur vos fournisseurs B2B." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700;800&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=3.13" />
+</head>
+<body>
+  <!-- LED Transit Status Ticker (station-m.net signature) -->
+  <div class="led-board tech-only">
+    <div class="led-inner">
+      <span class="led-status">
+        <span class="led-dot"></span>
+        ATELIER COMPTOIR · DEVIS INSTANTANÉ · LIGNE M · RÉPARATION
+      </span>
+      <span class="led-phone">01 86 10 14 83 · MEULAN-EN-YVELINES</span>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#devis" class="brand" id="brandHomeLink">
+        <svg class="brand-logo" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <rect width="200" height="200" rx="52" fill="#0E2C63" />
+          <path d="M48 134V62H68L100 105L132 62H152V134H132V92L100 132L68 92V134H48Z" fill="#FFFFFF" />
+          <rect x="48" y="148" width="104" height="10" rx="5" fill="#F0B43C" />
+        </svg>
+        <div class="brand-text">
+          <span class="brand-name" id="shopNameHeader">Station M</span>
+          <span class="brand-sub">MOBILE &amp; TECHNOLOGIE</span>
+        </div>
+      </a>
+
+      <nav class="nav-tabs tech-only" aria-label="Navigation principale">
+        <button class="nav-tab active" data-tab="search" id="tabBtnSearch">Devis rapide</button>
+        <button class="nav-tab" data-tab="suppliers" id="tabBtnSuppliers">Fournisseurs</button>
+        <button class="nav-tab" data-tab="pricing" id="tabBtnPricing">Règles de prix</button>
+        <button class="nav-tab" data-tab="history" id="tabBtnHistory">Historique &amp; Cache</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button type="button" id="sessionsToggleBtn" class="topbar-status-pill tech-only" aria-expanded="false" aria-controls="sessionsStatusBar" title="Afficher ou masquer l'état des connexions fournisseurs B2B">
+          <span id="sessionsTopDot" class="session-dot neutral"></span>
+          <span id="sessionsTopText">B2B…</span>
+          <span class="pill-caret" aria-hidden="true">▾</span>
+        </button>
+        <select id="modeSelect" class="mode-select tech-only" title="Mode d'interrogation des fournisseurs">
+          <option value="off">Live B2B (réel)</option>
+          <option value="demo">Mode Démo (simulé)</option>
+        </select>
+        <button id="clientModeBtn" class="btn btn-gold" title="Masquer les prix d'achat et marges pour montrer l'écran au client (touche C)">
+          <span>Affichage client</span>
+          <span class="kbd tech-only">C</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="client-mode-banner" id="clientModeBanner">
+      <span>Mode Affichage Client — Station M · Tarifs TTC pose comprise.</span>
+      <button class="btn btn-sm btn-gold" id="exitClientModeBtn">Mode technicien</button>
+    </div>
+
+    <!-- ══════════════════ TAB 1: DEVIS RAPIDE ══════════════════ -->
+    <section id="view-search" class="view-panel active">
+      <!-- B2B Session Health Drawer (à la demande depuis la pastille en barre supérieure) -->
+      <div id="sessionsStatusBar" class="sessions-bar tech-only is-collapsed">
+        <div class="sessions-bar-head">
+          <div class="sessions-bar-title">
+            <span>Sessions fournisseurs B2B</span>
+            <span id="sessionsSummaryPill" class="pill pill-neutral">Chargement…</span>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <button type="button" id="checkAllSessionsBtn" class="btn btn-sm">Vérifier les sessions</button>
+            <button type="button" id="closeSessionsDrawerBtn" class="btn btn-sm" aria-label="Fermer le panneau fournisseurs" title="Fermer">×</button>
+          </div>
+        </div>
+        <div id="sessionsQuickChips" class="sessions-chips"></div>
+      </div>
+
+      <div class="search-hero">
+        <h1 class="sr-only">Station M — Tarif de réparation instantané</h1>
+
+        <form id="searchForm" class="search-command" autocomplete="off">
+          <!-- LIGNE 1 : Modèle + Chercher + USB + Filtres -->
+          <div class="command-bar-row">
+            <div class="autocomplete-wrap">
+              <svg class="search-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+              <input
+                type="text"
+                id="searchInput"
+                placeholder="Modèle ou code matériel (ex. iPhone 15 Pro, S26 Ultra, SM-S948B, A3106…)"
+                autofocus
+              />
+              <button type="button" id="clearSearchBtn" class="clear-search-btn" aria-label="Effacer">×</button>
+              <div id="modelAutocomplete" class="autocomplete-list" role="listbox"></div>
+            </div>
+            <button type="submit" id="searchSubmitBtn" class="btn btn-primary search-submit">
+              Chercher
+            </button>
+            <button type="button" id="usbDetectBtn" class="usb-detect-btn tech-only" title="Scanner les téléphones branchés en USB (sans mode développeur ni débogage USB)">
+              <span id="usbStatusDot" class="usb-status-dot"></span>
+              <span id="usbStatusText">Détecter USB</span>
+            </button>
+            <button type="button" id="toggleFiltersBtn" class="btn btn-sm filter-toggle-btn" aria-expanded="false" aria-controls="filtersDrawer" title="Filtrer par marque ou accéder au Top 5">
+              <span>Filtres</span>
+              <span id="activeBrandChip" class="active-brand-chip" style="display:none;"></span>
+              <span class="pill-caret" aria-hidden="true">▾</span>
+            </button>
+          </div>
+
+          <!-- LIGNE 2 : Ruban compact des pièces (1 clic = recalcul immédiat) -->
+          <div class="part-strip-row">
+            <div class="part-radios" id="partRadios" role="radiogroup" aria-label="Type de pièce">
+              <label class="part-radio-label checked">
+                <input type="radio" name="partType" value="écran" checked />
+                <span class="part-thumb-wrap">
+                  <img src="/static/assets/parts/ecran.webp" alt="Écran smartphone" class="part-thumb" />
+                  <span class="part-check-dot">✓</span>
+                </span>
+                <span class="part-radio-title">Écran</span>
+              </label>
+              <label class="part-radio-label">
+                <input type="radio" name="partType" value="vitre arrière" />
+                <span class="part-thumb-wrap">
+                  <img src="/static/assets/parts/vitre_arriere.webp" alt="Vitre arrière smartphone" class="part-thumb" />
+                  <span class="part-check-dot">✓</span>
+                </span>
+                <span class="part-radio-title">Vitre arrière</span>
+              </label>
+              <label class="part-radio-label">
+                <input type="radio" name="partType" value="batterie" />
+                <span class="part-thumb-wrap">
+                  <img src="/static/assets/parts/batterie.webp" alt="Batterie smartphone" class="part-thumb" />
+                  <span class="part-check-dot">✓</span>
+                </span>
+                <span class="part-radio-title">Batterie</span>
+              </label>
+              <label class="part-radio-label">
+                <input type="radio" name="partType" value="module caméras" />
+                <span class="part-thumb-wrap">
+                  <img src="/static/assets/parts/camera.webp" alt="Module caméras smartphone" class="part-thumb" />
+                  <span class="part-check-dot">✓</span>
+                </span>
+                <span class="part-radio-title">Caméra</span>
+              </label>
+              <label class="part-radio-label">
+                <input type="radio" name="partType" value="connecteur de charge" />
+                <span class="part-thumb-wrap">
+                  <img src="/static/assets/parts/connecteur.webp" alt="Connecteur de charge USB-C" class="part-thumb" />
+                  <span class="part-check-dot">✓</span>
+                </span>
+                <span class="part-radio-title">Connecteur</span>
+              </label>
+              <label class="part-radio-label">
+                <input type="radio" name="partType" value="autre" />
+                <span class="part-thumb-wrap">
+                  <img src="/static/assets/parts/autre.webp" alt="Autres pièces détachées" class="part-thumb" />
+                  <span class="part-check-dot">✓</span>
+                </span>
+                <span class="part-radio-title">Autre…</span>
+              </label>
+            </div>
+            <div id="customPartWrap" class="custom-part-wrap">
+              <input
+                type="text"
+                id="customPartInput"
+                class="input"
+                placeholder="Pièce personnalisée (ex. écouteur interne, châssis...)"
+              />
+            </div>
+          </div>
+
+          <!-- TIROIR FILTRES À LA DEMANDE : Marques -->
+          <div id="filtersDrawer" class="filters-drawer">
+            <div class="filters-drawer-head">
+              <span class="seg-step-label">Filtrer par marque (auto-détectée à la saisie)</span>
+              <button type="button" id="closeFiltersDrawerBtn" class="btn btn-sm" aria-label="Fermer les filtres" title="Fermer">×</button>
+            </div>
+            <div class="brand-pills" id="brandPills">
+              <button type="button" class="brand-pill active" data-brand="">
+                <span class="brand-logo-box" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="#0E2C63" stroke-width="2.2" stroke-linecap="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+                </span>
+                <span>Toutes</span>
+              </button>
+              <button type="button" class="brand-pill" data-brand="Apple">
+                <span class="brand-logo-box" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="#111827"><path d="M16.365 1.43c0 1.14-.493 2.27-1.177 3.08-.744.9-1.99 1.57-2.987 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.572-2.27 1.206-2.98.804-.94 2.142-1.64 3.248-1.68.03.13.05.28.05.43zm4.565 15.71c-.03.07-.463 1.58-1.518 3.12-.945 1.34-1.94 2.71-3.43 2.71-1.517 0-1.9-.88-3.63-.88-1.698 0-2.302.91-3.67.91-1.377 0-2.332-1.26-3.428-2.8-1.287-1.82-2.323-4.63-2.323-7.28 0-4.28 2.797-6.55 5.552-6.55 1.448 0 2.675.95 3.6.95.865 0 2.222-1.01 3.902-1.01.613 0 2.886.06 4.374 2.19-.13.09-2.383 1.37-2.383 4.19 0 3.26 2.854 4.42 2.955 4.45z"/></svg>
+                </span>
+                <span>Apple</span>
+              </button>
+              <button type="button" class="brand-pill" data-brand="Samsung">
+                <span class="brand-logo-box" aria-hidden="true">
+                  <svg viewBox="0 0 32 20" width="20" height="14"><ellipse cx="16" cy="10" rx="15" ry="7.2" transform="rotate(-10 16 10)" fill="#1428A0"/><text x="16" y="12.6" text-anchor="middle" fill="#FFFFFF" font-family="Arial,sans-serif" font-weight="800" font-size="6.1" letter-spacing="0.2">SAMSUNG</text></svg>
+                </span>
+                <span>Samsung</span>
+              </button>
+              <button type="button" class="brand-pill" data-brand="Xiaomi">
+                <span class="brand-logo-box" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14"><rect x="1" y="1" width="22" height="22" rx="6.5" fill="#FF6900"/><path d="M6.2 16.5V8.3h5.6c1.5 0 2.5.9 2.5 2.4v5.8h-2.1v-5.3c0-.6-.3-1-.9-1H8.3v6.3H6.2zm3.2 0v-4.6h1.9v4.6H9.4zm6.4 0V8.3h2.1v8.2h-2.1z" fill="#FFFFFF"/></svg>
+                </span>
+                <span>Xiaomi / Redmi</span>
+              </button>
+              <button type="button" class="brand-pill" data-brand="Google">
+                <span class="brand-logo-box" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14"><path fill="#4285F4" d="M23.5 12.27c0-.85-.08-1.67-.22-2.45H12v4.64h6.46c-.28 1.5-1.12 2.77-2.39 3.62v3.01h3.87c2.26-2.08 3.56-5.15 3.56-8.82z"/><path fill="#34A853" d="M12 24c3.24 0 5.96-1.07 7.95-2.91l-3.87-3.01c-1.07.72-2.45 1.15-4.08 1.15-3.14 0-5.8-2.12-6.75-4.97H1.25v3.1C3.23 21.3 7.3 24 12 24z"/><path fill="#FBBC05" d="M5.25 14.26A7.19 7.19 0 0 1 4.87 12c0-.79.14-1.55.38-2.26V6.64H1.25A11.98 11.98 0 0 0 0 12c0 1.94.46 3.77 1.25 5.36l4-3.1z"/><path fill="#EA4335" d="M12 4.77c1.76 0 3.35.61 4.6 1.8l3.45-3.45C17.95 1.19 15.24 0 12 0 7.3 0 3.23 2.7 1.25 6.64l4 3.1C6.2 6.89 8.86 4.77 12 4.77z"/></svg>
+                </span>
+                <span>Google Pixel</span>
+              </button>
+              <button type="button" class="brand-pill" data-brand="Honor">
+                <span class="brand-logo-box" aria-hidden="true">
+                  <svg viewBox="0 0 28 18" width="18" height="12"><defs><linearGradient id="hnrG" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#00B5E2"/><stop offset="100%" stop-color="#6B21A8"/></linearGradient></defs><rect x="0.5" y="1" width="27" height="16" rx="4" fill="url(#hnrG)"/><text x="14" y="11.6" text-anchor="middle" fill="#FFFFFF" font-family="Arial,sans-serif" font-weight="800" font-size="6.6" letter-spacing="0.3">HONOR</text></svg>
+                </span>
+                <span>Honor</span>
+              </button>
+              <button type="button" class="brand-pill" data-brand="Huawei">
+                <span class="brand-logo-box" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="#CF0A2C"><path d="M12 15.8c-.4-2.8-1.9-7.9-1.7-10.3.1-1.3.9-2 1.7-2s1.6.7 1.7 2c.2 2.4-1.3 7.5-1.7 10.3z"/><path d="M10.8 16.3c-1.8-2.2-5.1-6.2-5.9-8.5-.4-1.2 0-2.2.8-2.6.8-.4 1.8 0 2.4 1.1 1.1 2.1 2.1 7.2 2.7 10z"/><path d="M13.2 16.3c1.8-2.2 5.1-6.2 5.9-8.5.4-1.2 0-2.2-.8-2.6-.8-.4-1.8 0-2.4 1.1-1.1 2.1-2.1 7.2-2.7 10z"/><path d="M9.8 17.3c-2.6-1.2-6.7-3.3-8.1-4.8-.8-.9-.8-1.9-.2-2.6.6-.6 1.6-.6 2.6.1 1.8 1.2 4.3 5 5.7 7.3z"/><path d="M14.2 17.3c2.6-1.2 6.7-3.3 8.1-4.8.8-.9.8-1.9.2-2.6-.6-.6-1.6-.6-2.6.1-1.8 1.2-4.3 5-5.7 7.3z"/><path d="M9.5 18.7c-2.5-.1-5.8-.3-7.3-.9-1-.4-1.3-1.2-1-1.9.3-.7 1.1-1 2.1-.8 1.9.4 4.6 2.2 6.2 3.6z"/><path d="M14.5 18.7c2.5-.1 5.8-.3 7.3-.9 1-.4 1.3-1.2 1-1.9-.3-.7-1.1-1-2.1-.8-1.9.4-4.6 2.2-6.2 3.6z"/></svg>
+                </span>
+                <span>Huawei</span>
+              </button>
+              <button type="button" class="brand-pill" data-brand="Oppo">
+                <span class="brand-logo-box" aria-hidden="true">
+                  <svg viewBox="0 0 28 18" width="18" height="12"><rect x="0.5" y="1" width="27" height="16" rx="8" fill="#1E8E3E"/><text x="14" y="11.6" text-anchor="middle" fill="#FFFFFF" font-family="Arial,sans-serif" font-weight="800" font-size="7.5">oppo</text></svg>
+                </span>
+                <span>Oppo</span>
+              </button>
+              <button type="button" class="brand-pill" data-brand="Motorola">
+                <span class="brand-logo-box" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14"><circle cx="12" cy="12" r="11" fill="#0E2C63"/><path d="M12 13.7L8.5 5.5 5.4 17.3h1.6l1.3-5.2c.3-1.2 1-1.6 1.6-.2L12 16l2.1-4.1c.6-1.4 1.3-1 1.6.2l1.3 5.2h1.6L15.5 5.5 12 13.7z" fill="#FFFFFF"/></svg>
+                </span>
+                <span>Motorola</span>
+              </button>
+              <button type="button" class="brand-pill" data-brand="OnePlus">
+                <span class="brand-logo-box" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="14" height="14"><rect x="2" y="4" width="18" height="18" rx="2.5" fill="none" stroke="#EB0028" stroke-width="2.2"/><path d="M10.4 17.5V10.6H8.8V9.2h3.4v8.3h-1.8z" fill="#EB0028"/><path d="M18.2 2v4.6M15.9 4.3h4.6" stroke="#EB0028" stroke-width="2.2" stroke-linecap="round"/></svg>
+                </span>
+                <span>OnePlus</span>
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <div class="quick-rows tech-only">
+          <div class="chip-row" id="quickAccessRow">
+            <span class="chip-label">Top 5 (90 jours) :</span>
+            <span style="font-size:12px; color:var(--ink-400);">Chargement…</span>
+          </div>
+        </div>
+
+        <!-- Bandeau détection USB automatique (Option A : 1 clic par pièce ou Tout chiffrer) -->
+        <div id="usbDeviceBanner" class="usb-device-banner" style="display:none;" aria-live="polite"></div>
+      </div>
+
+      <div id="demoNoticeBanner" class="banner-note tech-only" style="display:none;">
+        <span>
+          <span class="pill pill-gold" style="margin-right:6px;">MODE DÉMO</span>
+          Les tarifs affichés sont simulés pour tester l'interface. Passez en <strong>Live B2B (réel)</strong> et connectez vos comptes dans <strong>Fournisseurs</strong> pour vos vrais tarifs pro.
+        </span>
+        <button type="button" class="btn btn-sm btn-primary" id="goConnectSuppliersBtn">Connecter mes fournisseurs B2B</button>
+      </div>
+
+      <div id="streamBar" class="stream-bar" style="display:none;">
+        <div class="stream-progress-track">
+          <div id="streamProgressFill" class="stream-progress-fill"></div>
+        </div>
+        <div class="stream-bar-body">
+          <div class="stream-meta">
+            <div class="stream-title">
+              <span id="streamQueryTitle" class="stream-query-label"></span>
+              <span id="streamStatusPill" class="pill pill-accent"></span>
+              <span id="streamCachePill" class="pill pill-neutral tech-only" style="display:none;"></span>
+            </div>
+            <div class="stream-controls">
+              <button type="button" id="toggleSupplierPillsBtn" class="btn btn-sm tech-only" aria-expanded="false" aria-controls="supplierPills">Sources ▾</button>
+              <button type="button" id="toggleVisualAsideBtn" class="btn btn-sm tech-only" style="display:none;" title="Afficher ou masquer la fiche photo HD du modèle">Masquer photo</button>
+              <button type="button" id="copyQuoteBtn" class="btn btn-sm btn-gold" disabled>Copier devis client</button>
+              <button type="button" id="forceRefreshBtn" class="btn btn-sm tech-only">↻ Actualiser</button>
+            </div>
+          </div>
+          <div id="supplierPills" class="supplier-pills tech-only is-collapsed"></div>
+        </div>
+      </div>
+
+      <div id="resultsWorkspace" class="results-workspace">
+        <!-- Colonne latérale fixe : Validation visuelle HD (Face Avant + Face Arrière empilées + Fiche repères rapides) -->
+        <aside id="deviceVisualAside" class="device-visual-aside" style="display:none;" aria-label="Validation visuelle du modèle">
+          <div class="visual-aside-head">
+            <div>
+              <span class="visual-eyebrow">VALIDATION VISUELLE HD</span>
+              <h3 id="visualModelTitle" class="visual-model-title">—</h3>
+            </div>
+            <button type="button" id="refreshVisualBtn" class="btn btn-sm visual-icon-btn tech-only" title="Rechercher à nouveau les photos HD">↻</button>
+          </div>
+          <div id="visualModelAliases" class="visual-aliases" style="display:none;"></div>
+          <div id="visualSpecsCard" class="visual-specs-card" style="display:none;"></div>
+
+          <div id="visualFacesStack" class="visual-faces-stack">
+            <!-- Face Avant (haut) et Face Arrière (bas) injectées dynamiquement -->
+          </div>
+
+          <div class="visual-aside-foot tech-only">
+            <span id="visualSourceTag" class="visual-source-tag"></span>
+            <div class="visual-upload-btns">
+              <button type="button" class="visual-upload-btn" data-upload-side="front" title="Importer une photo locale de la face avant">+ Avant</button>
+              <button type="button" class="visual-upload-btn" data-upload-side="back" title="Importer une photo locale de la face arrière">+ Arrière</button>
+              <input type="file" id="visualFileInput" accept="image/png,image/jpeg,image/webp" style="display:none;" />
+            </div>
+          </div>
+        </aside>
+
+        <div class="results-main-col">
+          <div id="fallbackHistoryBanner" class="fallback-history-banner" style="display:none;"></div>
+
+          <!-- Vue multi-pièces "Tout chiffrer" : 4 pièces clés avec toutes les gammes d'offres -->
+          <section id="multiPartSection" class="multi-part-section" style="display:none;" aria-label="Devis rapide 4 pièces">
+            <div class="multi-part-head">
+              <div>
+                <span class="eyebrow">TOUT CHIFFRER · 4 PIÈCES CLÉS</span>
+                <h2 id="multiPartTitle" class="multi-part-title">—</h2>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span id="multiPartStatusPill" class="pill pill-accent">Chargement…</span>
+                <button type="button" id="refreshMultiPartBtn" class="btn btn-sm tech-only" title="Actualiser les 4 pièces (ignorer le cache)">↻ Actualiser</button>
+                <button type="button" id="closeMultiPartBtn" class="btn btn-sm">Fermer</button>
+              </div>
+            </div>
+            <div id="multiPartGrid" class="multi-part-grid"></div>
+          </section>
+
+          <div id="resultsContainer">
+            <div class="empty-state compact-empty">
+              <h2>Tapez un modèle ou branchez un téléphone en USB</h2>
+              <p>
+                Ex. <strong>iPhone 14 Plus</strong> ou <strong>Galaxy S26 Ultra</strong> · Les tarifs apparaissent instantanément en haut de l'écran.
+              </p>
+            </div>
+          </div>
+
+          <!-- Courbe d'évolution historique des prix (1M / 3M / 1An · Médian HT ↔ Prix Client TTC) -->
+          <section id="priceHistoryPanel" class="price-history-panel tech-only" style="display:none;" aria-label="Évolution historique des prix">
+            <div class="ph-head">
+              <div>
+                <span class="eyebrow">BASE LOCALE INDEXÉE · TENDANCE TARIFAIRE</span>
+                <h3 id="priceHistoryTitle" class="ph-title">Évolution des prix</h3>
+              </div>
+              <div class="ph-controls">
+                <div class="ph-seg" role="group" aria-label="Métrique affichée">
+                  <button type="button" class="ph-seg-btn active" data-history-metric="ht">Médian HT</button>
+                  <button type="button" class="ph-seg-btn" data-history-metric="client">Prix Client TTC</button>
+                </div>
+                <div class="ph-seg" role="group" aria-label="Période d'analyse">
+                  <button type="button" class="ph-seg-btn" data-history-range="1M">1M</button>
+                  <button type="button" class="ph-seg-btn active" data-history-range="3M">3M</button>
+                  <button type="button" class="ph-seg-btn" data-history-range="1Y">1An</button>
+                </div>
+              </div>
+            </div>
+            <div id="priceHistorySummary" class="ph-summary"></div>
+            <div id="priceChartMount" class="ph-chart-mount"></div>
+          </section>
+        </div>
+      </div>
+
+      <!-- Dock Panier Multi-Pièces fixe en bas + Tiroir dépliable vers le haut (0 px au-dessus des prix) -->
+      <section id="repairCartPanel" class="repair-cart-panel" style="display:none;" aria-label="Panier réparation multi-pièces">
+        <div id="cartDrawerBody" class="cart-drawer-body">
+          <div class="cart-head">
+            <div class="cart-title-wrap">
+              <span class="eyebrow">DEVIS MULTI-PIÈCES · COMPTOIR</span>
+              <h3 class="cart-title">Détail du panier réparation</h3>
+            </div>
+            <label class="cart-discount-ctrl tech-only" title="Remise main-d'œuvre appliquée automatiquement sur chaque pièce supplémentaire (2e, 3e...)">
+              <input type="checkbox" id="cartBundleToggle" checked />
+              <span>Remise pack :</span>
+              <input type="number" id="cartBundleAmount" class="cart-discount-input mono" min="0" max="150" step="5" value="15" />
+              <span>€ / pièce sup.</span>
+            </label>
+          </div>
+          <div id="repairCartItems" class="cart-items"></div>
+          <div id="repairCartTotals" class="cart-totals"></div>
+        </div>
+        <div class="cart-dock-bar">
+          <button type="button" id="toggleCartDrawerBtn" class="cart-dock-trigger" aria-expanded="false" aria-controls="cartDrawerBody">
+            <span class="cart-dock-badge">Panier</span>
+            <span id="cartCountPill" class="pill pill-accent">0 pièce</span>
+            <span id="cartDockTotal" class="cart-dock-total mono">0 € TTC</span>
+            <span id="cartDockDiscount" class="pill pill-green" style="display:none;"></span>
+            <span id="cartDockMargin" class="pill pill-green tech-only" style="display:none;"></span>
+            <span id="cartDockChevron" class="cart-dock-chevron">Détails ▲</span>
+          </button>
+          <div class="cart-head-actions">
+            <button type="button" id="copyCartQuoteBtn" class="btn btn-sm btn-gold">Copier devis</button>
+            <button type="button" id="whatsappCartBtn" class="btn btn-sm cart-wa-btn">WhatsApp ↗</button>
+            <button type="button" id="printCartBtn" class="btn btn-sm">Imprimer / PDF</button>
+            <button type="button" id="clearCartBtn" class="btn btn-sm btn-danger tech-only">Vider</button>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <!-- ══════════════════ TAB 2: FOURNISSEURS ══════════════════ -->
+    <section id="view-suppliers" class="view-panel">
+      <div class="section-head">
+        <div>
+          <span class="eyebrow">GROSSISTES PRO B2B</span>
+          <h2>Fournisseurs B2B configurés</h2>
+          <p id="suppliersSummary" class="suppliers-summary">Vert = prêt · Orange = à vérifier · Rouge = reconnexion nécessaire.</p>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn" id="checkAllSessionsBtn2">Vérifier toutes les sessions</button>
+          <button type="button" class="btn btn-primary" id="openAddSupplierBtn">+ Ajouter un fournisseur</button>
+        </div>
+      </div>
+
+      <div id="suppliersGrid" class="suppliers-grid"></div>
+    </section>
+
+    <!-- ══════════════════ TAB 3: RÈGLES DE PRIX ══════════════════ -->
+    <section id="view-pricing" class="view-panel">
+      <div class="section-head">
+        <div>
+          <span class="eyebrow">MARGES &amp; MAIN D'ŒUVRE</span>
+          <h2>Règles de tarification (HT → Prix Client TTC)</h2>
+          <p>Calibrées sur votre grille (15 € HT → 40 €, 25 € HT → 70 €, 100 € HT → 140 €) et entièrement ajustables.</p>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="btn" id="resetRulesBtn">Réinitialiser les défauts</button>
+          <button type="button" class="btn btn-primary" id="openAddRuleBtn">+ Nouvelle règle</button>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <h3 style="margin:0 0 12px; font-size:15px; font-weight:800; color:var(--navy-900);">Paramètres globaux</h3>
+        <form id="settingsForm" class="field-grid">
+          <div class="field">
+            <label for="settingShopName">Nom de l'atelier</label>
+            <input type="text" id="settingShopName" class="input" />
+          </div>
+          <div class="field">
+            <label for="settingTva">Taux TVA (%)</label>
+            <input type="number" step="0.5" min="0" max="30" id="settingTva" class="input mono" />
+          </div>
+          <div class="field">
+            <label for="settingCacheTtl">Durée cache SQLite (heures)</label>
+            <input type="number" step="1" min="1" max="168" id="settingCacheTtl" class="input mono" />
+          </div>
+          <div class="field">
+            <label for="settingTimeout">Timeout par fournisseur (sec)</label>
+            <input type="number" step="1" min="2" max="20" id="settingTimeout" class="input mono" />
+          </div>
+          <div class="field">
+            <label for="settingShippingHt">Frais de port HT / commande (€)</label>
+            <input type="number" step="0.5" min="0" max="50" id="settingShippingHt" class="input mono" />
+          </div>
+          <div class="field">
+            <label for="settingWarrantyPct">Provision casse / SAV (%)</label>
+            <input type="number" step="0.5" min="0" max="30" id="settingWarrantyPct" class="input mono" />
+          </div>
+          <div class="field">
+            <label for="settingBundleDiscount">Remise pack 2e pièce TTC (€)</label>
+            <input type="number" step="1" min="0" max="100" id="settingBundleDiscount" class="input mono" />
+          </div>
+          <div class="field" style="justify-content:flex-end;">
+            <button type="submit" class="btn btn-primary">Enregistrer</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="panel-card">
+        <h3 style="margin:0 0 12px; font-size:15px; font-weight:800; color:var(--navy-900);">Simulateur instantané</h3>
+        <div class="field-grid">
+          <div class="field">
+            <label for="simPriceHt">Prix fournisseur médian HT (€)</label>
+            <input type="number" step="0.5" min="1" value="15" id="simPriceHt" class="input mono" />
+          </div>
+          <div class="field">
+            <label for="simPartCat">Catégorie de pièce</label>
+            <select id="simPartCat" class="input">
+              <option value="ecran">Écran</option>
+              <option value="batterie">Batterie</option>
+              <option value="connecteur">Connecteur de charge</option>
+              <option value="vitre_arriere">Vitre arrière / Châssis</option>
+              <option value="camera">Caméra</option>
+              <option value="autre">Autre pièce</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="simQuality">Qualité</label>
+            <select id="simQuality" class="input">
+              <option value="premier_prix">LCD / Incell (Premier prix)</option>
+              <option value="oled_compatible">OLED Compatible</option>
+              <option value="original_recond">Original Reconditionné (ReLife)</option>
+              <option value="original">Original / Service Pack</option>
+              <option value="compatible">Compatible Standard</option>
+              <option value="sans_message">Sans Message / +mAh</option>
+            </select>
+          </div>
+        </div>
+        <div id="simOutput" class="sim-result"></div>
+      </div>
+
+      <div class="panel-card">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Règle</th>
+                <th>Catégorie</th>
+                <th>Qualité</th>
+                <th>Tranche HT</th>
+                <th>TVA</th>
+                <th>Coeff</th>
+                <th>MO / Marge fixe</th>
+                <th>Arrondi</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="rulesTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ══════════════════ TAB 4: HISTORIQUE & CACHE ══════════════════ -->
+    <section id="view-history" class="view-panel">
+      <div class="section-head">
+        <div>
+          <span class="eyebrow">PERFORMANCE COMPTOIR</span>
+          <h2>Historique des devis &amp; Cache SQLite</h2>
+          <p>Les recherches récentes s'affichent instantanément (&lt; 10 ms) pendant l'actualisation en arrière-plan.</p>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" id="refreshHistoryBtn">↻ Actualiser</button>
+          <button type="button" class="btn btn-danger" id="clearCacheBtn">Vider le cache des prix</button>
+        </div>
+      </div>
+
+      <div id="cacheStatsRow" class="sim-result" style="margin-bottom:18px;"></div>
+
+      <div class="panel-card">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Recherche</th>
+                <th>Catégorie</th>
+                <th>Offres</th>
+                <th>À partir de (TTC)</th>
+                <th>Date</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="historyTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span><span class="footer-gold">STATION M</span> · 47 Rue du Maréchal Foch · 78250 Meulan-en-Yvelines</span>
+      <span>LUN–DIM 9H–21H · <span class="footer-gold">01 86 10 14 83</span> · contact@station-m.net</span>
+    </div>
+  </footer>
+
+  <!-- ══════════════════ MODAL: CONNEXION B2B FACILE / CHROME / CSV ══════════════════ -->
+  <div id="sessionModalBackdrop" class="modal-backdrop">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <h3 id="sessionModalTitle">Connexion fournisseur</h3>
+          <span id="modalSessionStatusPill" class="pill pill-red">Non connecté</span>
+        </div>
+        <button type="button" class="btn btn-sm" id="closeSessionModalBtn">Fermer</button>
+      </div>
+
+      <div class="modal-tabs">
+        <button type="button" class="btn btn-sm btn-primary" data-modal-pane="login">Connexion facile</button>
+        <button type="button" class="btn btn-sm" data-modal-pane="cookie">Session Chrome existante</button>
+        <button type="button" class="btn btn-sm" data-modal-pane="csv">Catalogue CSV</button>
+      </div>
+
+      <!-- Pane 1: Easy In-App Login (Chrome 1-click OR Direct Email/Password in memory) -->
+      <div id="modalPaneLogin" style="display:flex; flex-direction:column; gap:14px;">
+        <div style="background:var(--sand); border:1px solid var(--border); border-radius:14px; padding:14px;">
+          <div style="font-weight:800; font-size:13.5px; color:var(--navy-900); margin-bottom:4px;">
+            Option 1 (Recommandée) — Connexion via votre fenêtre Chrome
+          </div>
+          <p style="margin:0 0 10px; font-size:12.5px; color:var(--ink-500);">
+            Ouvre Chrome sur la page pro du fournisseur. Connectez-vous (gère CAPTCHA, 2FA &amp; anti-robot) puis fermez la fenêtre : la session passe au <strong style="color:var(--green);">vert</strong> automatiquement. <em>(En mode Service Windows, double-cliquez sur <code>Connecter-Chrome-B2B.bat</code> dans le dossier Station M.)</em>
+          </p>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary" id="launchBrowserLoginBtn">Ouvrir Chrome et me connecter</button>
+            <button type="button" class="btn" id="testSingleSessionBtn">Tester la session</button>
+            <button type="button" class="btn btn-danger" id="disconnectSessionBtn" style="display:none;">Déconnecter</button>
+          </div>
+        </div>
+
+        <form id="credentialsLoginForm" style="background:var(--cream); border:1px solid var(--border); border-radius:14px; padding:14px; display:flex; flex-direction:column; gap:10px;">
+          <div>
+            <div style="font-weight:800; font-size:13.5px; color:var(--navy-900);">
+              Option 2 — Initier le login directement ici
+            </div>
+            <p style="margin:2px 0 0; font-size:12px; color:var(--ink-500);">
+              Votre mot de passe n'est <strong>jamais enregistré</strong> : utilisé uniquement en mémoire pour obtenir les cookies de session.
+            </p>
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="loginEmailInput">Email compte pro</label>
+              <input type="email" id="loginEmailInput" class="input" required placeholder="service@station-m.net" autocomplete="username" />
+            </div>
+            <div class="field">
+              <label for="loginPasswordInput">Mot de passe</label>
+              <input type="password" id="loginPasswordInput" class="input" required placeholder="••••••••" autocomplete="current-password" />
+            </div>
+          </div>
+          <div id="credentialsLoginMsg" style="display:none; font-size:12.5px; font-weight:600;"></div>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <a href="#" target="_blank" rel="noopener" class="btn btn-sm" id="openSupplierLoginLink">Ouvrir le site ↗</a>
+            <button type="submit" id="credentialsSubmitBtn" class="btn btn-gold">Se connecter</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Pane 2: Import Existing Chrome Session Cookies -->
+      <div id="modalPaneCookie" style="display:none;">
+        <p style="margin:0 0 10px; font-size:13px; color:var(--ink-600);">
+          Déjà connecté sur ce fournisseur dans Chrome ? Exportez les cookies avec <strong>Cookie-Editor</strong> (JSON) ou copiez l'en-tête <code>Cookie</code> (F12 → Network) et collez-le ici :
+        </p>
+        <form id="cookieSessionForm" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="field">
+            <label for="cookieHeaderInput">Cookie Chrome ou export JSON :</label>
+            <textarea id="cookieHeaderInput" class="input" placeholder="Ex: PHPSESSID=abc123; form_key=xyz...   OU   [{&quot;name&quot;:&quot;...&quot;,&quot;value&quot;:&quot;...&quot;}]"></textarea>
+          </div>
+          <div style="display:flex; justify-content:flex-end;">
+            <button type="submit" class="btn btn-primary">Enregistrer la session Chrome</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Pane 3: CSV Catalog -->
+      <div id="modalPaneCsv" style="display:none;">
+        <p style="margin:0 0 10px; font-size:13px; color:var(--ink-600);">
+          Importez un fichier tarif CSV/TSV de ce grossiste (colonnes : <code>titre</code> / <code>designation</code>, <code>prix_ht</code>, <code>sku</code>, <code>stock</code>). Recherche instantanée (&lt; 5 ms).
+        </p>
+        <form id="csvCatalogForm" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="field">
+            <label for="csvFileInput">Choisir un fichier CSV</label>
+            <input type="file" id="csvFileInput" accept=".csv,.tsv,.txt" class="input" />
+          </div>
+          <div class="field">
+            <label for="csvTextInput">Ou coller directement le CSV :</label>
+            <textarea id="csvTextInput" class="input" placeholder="titre;prix_ht;stock&#10;Ecran Complet iPhone 14 Plus JK Incell;14.50;oui&#10;Ecran Complet iPhone 14 Plus Soft OLED;24.90;oui"></textarea>
+          </div>
+          <div style="display:flex; justify-content:flex-end;">
+            <button type="submit" class="btn btn-primary">Importer dans le catalogue local</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══════════════════ MODAL: AJOUTER FOURNISSEUR ══════════════════ -->
+  <div id="addSupplierModalBackdrop" class="modal-backdrop">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h3>Ajouter un fournisseur</h3>
+        <button type="button" class="btn btn-sm" id="closeAddSupplierModalBtn">Fermer</button>
+      </div>
+      <form id="addSupplierForm" style="display:flex; flex-direction:column; gap:12px;">
+        <div class="field-grid">
+          <div class="field">
+            <label for="supNameInput">Nom du fournisseur</label>
+            <input type="text" id="supNameInput" class="input" required placeholder="Ex. Piece-Mobile" />
+          </div>
+          <div class="field">
+            <label for="supPlatformInput">Plateforme</label>
+            <select id="supPlatformInput" class="input">
+              <option value="generic">Générique / Auto</option>
+              <option value="shopify">Shopify</option>
+              <option value="magento">Magento 2</option>
+              <option value="prestashop">PrestaShop</option>
+              <option value="doofinder">Doofinder (API JSON)</option>
+              <option value="bricophone">Brico-Phone (API JSON)</option>
+              <option value="melectronique">M-Électronique (GlobalFlexit)</option>
+              <option value="foneday">Foneday (Meilisearch)</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="supBaseUrlInput">URL principale</label>
+          <input type="url" id="supBaseUrlInput" class="input" required placeholder="https://www.exemple.fr" />
+        </div>
+        <div class="field">
+          <label for="supSearchUrlInput">URL de recherche (utilisez <code>{query}</code>)</label>
+          <input type="text" id="supSearchUrlInput" class="input mono" required placeholder="https://www.exemple.fr/recherche?s={query}" />
+        </div>
+        <div class="field">
+          <label for="supLoginUrlInput">URL de connexion B2B (optionnel)</label>
+          <input type="url" id="supLoginUrlInput" class="input" placeholder="https://www.exemple.fr/connexion" />
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button type="submit" class="btn btn-primary">Ajouter</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ══════════════════ MODAL: ÉDITER / AJOUTER RÈGLE DE PRIX ══════════════════ -->
+  <div id="ruleModalBackdrop" class="modal-backdrop">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h3 id="ruleModalTitle">Règle de tarification</h3>
+        <button type="button" class="btn btn-sm" id="closeRuleModalBtn">Fermer</button>
+      </div>
+      <form id="ruleForm" style="display:flex; flex-direction:column; gap:12px;">
+        <input type="hidden" id="ruleIdInput" />
+        <div class="field">
+          <label for="ruleLabelInput">Libellé</label>
+          <input type="text" id="ruleLabelInput" class="input" required placeholder="Ex. Écran — OLED Compatible" />
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="ruleCatInput">Catégorie pièce</label>
+            <select id="ruleCatInput" class="input">
+              <option value="ecran">Écran</option>
+              <option value="batterie">Batterie</option>
+              <option value="connecteur">Connecteur de charge</option>
+              <option value="vitre_arriere">Vitre arrière / Châssis</option>
+              <option value="camera">Caméra</option>
+              <option value="autre">Autre</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ruleQualityInput">Qualité ciblée</label>
+            <select id="ruleQualityInput" class="input">
+              <option value="all">Toutes qualités</option>
+              <option value="premier_prix">LCD / Incell (Premier prix)</option>
+              <option value="oled_compatible">OLED Compatible</option>
+              <option value="original_recond">Original Reconditionné (ReLife)</option>
+              <option value="original">Original / Service Pack</option>
+              <option value="compatible">Compatible Standard</option>
+              <option value="sans_message">Sans Message / +mAh</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="ruleMinHtInput">Prix HT min (€)</label>
+            <input type="number" step="0.01" id="ruleMinHtInput" class="input mono" value="0" required />
+          </div>
+          <div class="field">
+            <label for="ruleMaxHtInput">Prix HT max (€)</label>
+            <input type="number" step="0.01" id="ruleMaxHtInput" class="input mono" value="9999" required />
+          </div>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="ruleMultiplierInput">Coefficient (ex. 1.0)</label>
+            <input type="number" step="0.05" min="0.5" id="ruleMultiplierInput" class="input mono" value="1.0" required />
+          </div>
+          <div class="field">
+            <label for="ruleLaborInput">Main d'œuvre / marge fixe (€)</label>
+            <input type="number" step="1" id="ruleLaborInput" class="input mono" value="30" required />
+          </div>
+          <div class="field">
+            <label for="ruleMinMarginInput">Marge min (€)</label>
+            <input type="number" step="1" id="ruleMinMarginInput" class="input mono" value="20" required />
+          </div>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="ruleRoundingInput">Arrondi client</label>
+            <select id="ruleRoundingInput" class="input">
+              <option value="nearest_5">Arrondi au 5 € le plus proche</option>
+              <option value="ceil_5">Arrondi au 5 € supérieur</option>
+              <option value="end_9">Finition en 9 € (39 €, 69 €...)</option>
+              <option value="none">Exact (sans arrondi)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ruleApplyTvaInput">Conversion HT → TTC</label>
+            <select id="ruleApplyTvaInput" class="input">
+              <option value="1">Oui (+ TVA configurée)</option>
+              <option value="0">Non (calcul direct sur HT)</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button type="submit" class="btn btn-primary">Enregistrer la règle</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ══════════════════ MODAL: ZOOM PHOTO HD (FACE AVANT / ARRIÈRE) ══════════════════ -->
+  <div id="photoLightboxBackdrop" class="modal-backdrop lightbox-backdrop">
+    <div class="lightbox-dialog" role="dialog" aria-modal="true" aria-label="Aperçu HD du smartphone">
+      <div class="lightbox-head">
+        <div>
+          <span class="visual-eyebrow" id="lightboxSideLabel">FACE AVANT</span>
+          <h3 id="lightboxTitle" class="lightbox-title">—</h3>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <div id="lightboxSideSwitcher" class="ph-seg" style="display:none;">
+            <button type="button" class="ph-seg-btn" data-lb-side="front">Face Avant</button>
+            <button type="button" class="ph-seg-btn" data-lb-side="back">Face Arrière</button>
+          </div>
+          <button type="button" class="btn btn-sm" id="closeLightboxBtn">Fermer (Échap)</button>
+        </div>
+      </div>
+      <div class="lightbox-stage">
+        <img id="lightboxImg" src="" alt="Photo HD du smartphone" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Feuille dédiée Impression / Export PDF (1 page A4 pro, masquée à l'écran) -->
+  <section id="printQuoteSheet" class="print-quote-sheet" aria-hidden="true"></section>
+
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/static/models_catalog.js?v=3.13"></script>
+  <script src="/static/app.js?v=3.13"></script>
+</body>
+</html>

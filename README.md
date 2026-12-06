@@ -1,0 +1,45 @@
+# STATION M — Devis Rapide (Atelier Réparation)
+
+Application web locale ultra-rapide en français pour établir un devis client en quelques secondes au comptoir, en interrogeant vos fournisseurs B2B en parallèle sans jamais bloquer l'affichage.
+
+## Mode Service Windows (recommandé pour le PC comptoir — démarrage auto)
+Pour que STATION M démarre automatiquement dès l'allumage du PC (sans fenêtre noire, avec redémarrage automatique en cas de crash et surveillance `/api/health`) :
+
+1. **Décompressez** `station-m-repair-price.zip` dans un dossier fixe (ex. `C:\StationM\repair-price\`).
+2. Double-cliquez sur **`Installer-Service-Windows.bat`** (acceptez la demande Administrateur) :
+   - Installe le service Windows natif **`StationMDevisRapide`** en démarrage automatique (`auto`) avec reprise sur panne Windows (`5s / 10s / 30s`) + bascule automatique Tâche Système `ONSTART` si besoin.
+   - Ouvre le Pare-feu Windows (port `8765`, réseau privé atelier) pour les tablettes/téléphones sur le Wi-Fi.
+   - Crée le raccourci Bureau **`STATION M - Devis Rapide`**.
+3. Utilitaires inclus :
+   - **`Ouvrir-STATION-M.bat`** : ouvre instantanément l'interface dans le navigateur.
+   - **`Statut-Service-Windows.bat`** : vérifie l'état du service, teste `/api/health`, affiche les logs (`data\logs\station-m-service.log`) et permet de redémarrer en 1 touche.
+   - **`Desinstaller-Service-Windows.bat`** : supprime proprement le service sans toucher à vos données (`data\`).
+
+## Lancement ponctuel (sans installer de service — Windows / macOS / Linux)
+Prérequis : **Python 3.10+** installé ([python.org/downloads](https://www.python.org/downloads/) — sur Windows, cochez *"Add Python to PATH"*).
+
+1. **Décompressez** l'archive `station-m-repair-price.zip`.
+2. Lancez le script correspondant à votre ordinateur (le 1er lancement crée automatiquement `.venv` et installe les dépendances, puis ouvre le navigateur) :
+   - **Windows** : double-cliquez sur **`Lancer-STATION-M.bat`**
+   - **macOS** : double-cliquez sur **`Lancer-STATION-M.command`** *(si macOS demande confirmation au premier lancement : clic droit → Ouvrir)*
+   - **Linux / Terminal** : `./start.sh`
+3. L'application choisit automatiquement un port libre (par défaut **`8765`**, jamais en conflit avec le port `8080`), attend que le serveur soit prêt, puis s'ouvre automatiquement dans votre navigateur. Elle reste aussi accessible sur le Wi-Fi de la boutique (tablette/téléphone) à l'adresse affichée dans la fenêtre.
+
+*(Optionnel, uniquement pour le bouton « Ouvrir Chromium » en lancement ponctuel : exécutez une fois `.venv/bin/playwright install chromium` sur Mac/Linux ou `.venv\Scripts\playwright.exe install chromium` sur Windows. En mode Service Windows, utilisez le login direct dans l'app, le collage Cookie-Editor ou l'import CSV.)*
+
+## Connexion à vos comptes B2B (sans stocker de mot de passe)
+1. Ouvrez l'onglet **Fournisseurs** (9 grossistes actifs par défaut : DeshGSM, Utopya, Tout-Pour-Phone, Mobilax, LCD-Phone, Pieces2Mobile, Jen's Mobiles, AxessPOP, France Access — plus 8 grossistes complémentaires préconfigurés en désactivé prêts à activer après création de compte : World iTech, SOSav, Brico-Phone, M-Électronique, Foneday, cPix, Horepa, MyPart).
+2. Un voyant **vert** indique une session active, un voyant **rouge** une connexion requise. Cliquez sur un fournisseur pour vous connecter.
+3. Trois méthodes disponibles :
+   - **Ouvrir Chrome et me connecter** : connectez-vous manuellement une seule fois (gère 2FA & Cloudflare) puis fermez la fenêtre ; vos cookies sont enregistrés localement dans `data/sessions/` (`chmod 600`).
+   - **Login direct dans l'app** : identifiants utilisés uniquement en mémoire (jamais enregistrés sur disque) pour obtenir les cookies de session.
+   - **Session Chrome existante / Catalogue CSV** : collez un export Cookie-Editor (JSON) ou importez un tarif CSV pour des réponses instantanées (< 5 ms).
+
+## Fonctionnalités
+- **Saisie assistée en 3 étapes** : 1. Pièce (boutons radio + champ *Autre*) → 2. Marque → 3. Modèle avec auto-complétion instantanée (`↑` `↓` `Entrée`), filtrage strict des variantes et exclusion des accessoires.
+- **Résultats progressifs (SSE)** : affichage instantané depuis le cache SQLite (< 10 ms si déjà consulté), puis mise à jour en direct dès le 1er fournisseur qui répond, avec liens cliquables vers chaque article.
+- **Classement automatique par qualité** : *LCD / Incell Premier prix*, *OLED Compatible*, *Original Reconditionné (ReLife / Pulled)*, *Original / Service Pack*.
+- **Conversion TTC → HT automatique** : les fournisseurs affichant des prix publics TTC (ex. Pieces2Mobile) sont convertis automatiquement en HT pour une médiane homogène.
+- **Grille HT → TTC éditable** : calibrée par défaut sur `15 € HT → 40 €`, `25 € HT → 70 €`, `100 € HT → 140 €` (TVA 20 %), avec simulateur instantané.
+- **Mode Affichage Client** (touche `C`) : masque les coûts d'achat et marges pour tourner l'écran vers le client.
+- **Copie devis SMS / WhatsApp** en 1 clic.

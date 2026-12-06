@@ -1,0 +1,3839 @@
+/* STATION M — Devis Rapide · Frontend Streaming Controller */
+
+const state = {
+  activeTab: "search",
+  eventSource: null,
+  currentQuery: "",
+  currentQueryKey: "",
+  currentTiers: [],
+  currentPartLabel: "",
+  currentDeviceModel: "",
+  currentMode: "auto",
+  lastTierPrices: {},
+  openTierDrawers: new Set(),
+  suppliers: [],
+  rules: [],
+  settings: {},
+  modalSupplier: null,
+  historyRange: "3M",
+  historyMetric: "ht",
+  lastHistoryData: null,
+  currentVisual: null,
+  pendingUploadSide: "front",
+  cart: [],
+  cartBundleEnabled: true,
+  cartBundleDiscount: 15,
+  usbDevices: [],
+  usbSelectedKey: null,
+  usbDiagnostics: {},
+  usbEventSource: null,
+  usbAutoSearch: false,
+  usbDismissedKeys: new Set(),
+  usbLastAutoLaunchedKey: null,
+  multiPartSource: null,
+  multiPartModel: "",
+  multiPartData: {},
+  filtersOpen: false,
+  sessionsDrawerOpen: false,
+  supplierPillsOpen: false,
+  cartExpanded: false,
+  visualAsideHidden: true,
+  techDetailsOpen: false,
+};
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+const fmtEur = (n) => {
+  if (n === null || n === undefined || Number.isNaN(Number(n))) return "—";
+  const val = Number(n);
+  return Number.isInteger(val)
+    ? `${val} €`
+    : `${val.toFixed(2).replace(".", ",")} €`;
+};
+
+const fmtEurExact = (n) => {
+  if (n === null || n === undefined || Number.isNaN(Number(n))) return "—";
+  return `${Number(n).toFixed(2).replace(".", ",")} €`;
+};
+
+const esc = (str) =>
+  String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+
+function toast(msg, kind = "") {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  $("#toastStack").appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transition = "opacity 0.25s ease";
+    setTimeout(() => el.remove(), 260);
+  }, 2600);
+}
+
+function relativeTimeFr(unixSec) {
+  if (!unixSec) return "jamais";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - unixSec));
+  if (diff < 60) return `il y a ${diff} s`;
+  if (diff < 3600) return `il y a ${Math.floor(diff / 60)} min`;
+  if (diff < 86400) return `il y a ${Math.floor(diff / 3600)} h`;
+  return `il y a ${Math.floor(diff / 86400)} j`;
+}
+
+function formatDayFr(isoDay, includeYear = true) {
+  if (!isoDay) return "—";
+  const parts = String(isoDay).split("-");
+  if (parts.length !== 3) return isoDay;
+  return includeYear ? `${parts[2]}/${parts[1]}/${parts[0]}` : `${parts[2]}/${parts[1]}`;
+}
+
+function formatDateFr(unixSec) {
+  if (!unixSec) return "date inconnue";
+  const d = new Date(Number(unixSec) * 1000);
+  return d.toLocaleDateString("fr-FR", { day: "2-digit", month: "2-digit", year: "numeric" });
+}
+
+async function api(url, opts = {}) {
+  const { timeoutMs = 0, headers, ...fetchOpts } = opts;
+  let ctrl = null;
+  let timer = null;
+  if (timeoutMs > 0 && !fetchOpts.signal && typeof AbortController !== "undefined") {
+    ctrl = new AbortController();
+    timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  }
+  let res;
+  try {
+    res = await fetch(url, {
+      cache: fetchOpts.cache || "no-store",
+      headers: { "Content-Type": "application/json", ...(headers || {}) },
+      ...fetchOpts,
+      ...(ctrl ? { signal: ctrl.signal } : {}),
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("Délai d'attente dépassé — vérifiez que le serveur local STATION M répond.");
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { detail: text };
+  }
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Erreur HTTP ${res.status}`);
+  }
+  return data;
+}
+
+/* ── Navigation & Keyboard Shortcuts ────────────────────────────────────────── */
+
+function setFiltersOpen(open) {
+  state.filtersOpen = Boolean(open);
+  $("#filtersDrawer")?.classList.toggle("is-open", state.filtersOpen);
+  $(".search-hero")?.classList.toggle("filters-open", state.filtersOpen);
+  $("#toggleFiltersBtn")?.setAttribute("aria-expanded", String(state.filtersOpen));
+}
+
+function setSessionsDrawerOpen(open) {
+  state.sessionsDrawerOpen = Boolean(open);
+  $("#sessionsStatusBar")?.classList.toggle("is-collapsed", !state.sessionsDrawerOpen);
+  const toggleBtn = $("#sessionsToggleBtn");
+  if (toggleBtn) {
+    toggleBtn.classList.toggle("is-open", state.sessionsDrawerOpen);
+    toggleBtn.setAttribute("aria-expanded", String(state.sessionsDrawerOpen));
+  }
+}
+
+function setSupplierPillsOpen(open) {
+  state.supplierPillsOpen = Boolean(open);
+  $("#supplierPills")?.classList.toggle("is-collapsed", !state.supplierPillsOpen);
+  $("#toggleSupplierPillsBtn")?.setAttribute("aria-expanded", String(state.supplierPillsOpen));
+}
+
+function setCartExpanded(open) {
+  state.cartExpanded = Boolean(open);
+  const panel = $("#repairCartPanel");
+  if (panel) panel.classList.toggle("is-expanded", state.cartExpanded);
+  const btn = $("#toggleCartDrawerBtn");
+  if (btn) btn.setAttribute("aria-expanded", String(state.cartExpanded));
+  const chev = $("#cartDockChevron");
+  if (chev) chev.textContent = state.cartExpanded ? "Réduire ▼" : "Détails ▲";
+}
+
+function setHasSearchResults(active) {
+  $("#view-search")?.classList.toggle("has-results", Boolean(active));
+}
+
+function updateActiveBrandBadge() {
+  const chip = $("#activeBrandChip");
+  if (!chip) return;
+  if (segState.brand) {
+    chip.textContent = segState.brand;
+    chip.style.display = "inline-flex";
+  } else {
+    chip.textContent = "";
+    chip.style.display = "none";
+  }
+}
+
+function updateSupplierPillsToggleLabel(completed, total, isDone = false) {
+  const btn = $("#toggleSupplierPillsBtn");
+  if (!btn) return;
+  const pills = $$("#supplierPills .sup-pill");
+  const warnCount = pills.filter((el) =>
+    ["auth_required", "blocked", "timeout", "error"].includes(el.dataset.status)
+  ).length;
+  const t = Math.max(total || pills.length || 0, 0);
+  const c = Math.min(completed || 0, t);
+  if (!t) {
+    btn.innerHTML = `Sources <span class="pill-caret" aria-hidden="true">▾</span>`;
+    return;
+  }
+  const text = !isDone
+    ? `Sources ${c}/${t}…`
+    : warnCount > 0
+    ? `Sources (${t}/${t} · ⚠ ${warnCount})`
+    : `Sources (${t}/${t})`;
+  btn.innerHTML = `${esc(text)} <span class="pill-caret" aria-hidden="true">▾</span>`;
+}
+
+function switchTab(tab) {
+  state.activeTab = tab;
+  $$(".nav-tab").forEach((btn) =>
+    btn.classList.toggle("active", btn.dataset.tab === tab)
+  );
+  $$(".view-panel").forEach((p) =>
+    p.classList.toggle("active", p.id === `view-${tab}`)
+  );
+
+  document.body.classList.toggle("has-cart-dock", tab === "search" && state.cart.length > 0);
+  if (tab !== "search") setSessionsDrawerOpen(false);
+
+  if (tab === "suppliers") loadSuppliers();
+  if (tab === "pricing") {
+    loadPricingRules();
+    loadSettings();
+  }
+  if (tab === "history") loadHistoryAndCache();
+}
+
+function toggleClientMode(force) {
+  const next =
+    typeof force === "boolean"
+      ? force
+      : !document.body.classList.contains("client-mode");
+  document.body.classList.toggle("client-mode", next);
+  if (next && state.activeTab !== "search") {
+    switchTab("search");
+  }
+  if (next) {
+    setFiltersOpen(false);
+    setSessionsDrawerOpen(false);
+    setSupplierPillsOpen(false);
+  }
+  $("#clientModeBtn").classList.toggle("btn-dark", next);
+}
+
+/* ── Live SSE Search Engine ─────────────────────────────────────────────────── */
+
+function closeActiveStream() {
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
+}
+
+function closeMultiPartStream() {
+  if (state.multiPartSource) {
+    state.multiPartSource.close();
+    state.multiPartSource = null;
+  }
+}
+
+function startSearch(query, { forceRefresh = false } = {}) {
+  const trimmed = (query || "").trim();
+  if (trimmed.length < 2) {
+    toast("Saisissez au moins un modèle et une pièce (ex. écran iphone 14 plus)", "err");
+    return;
+  }
+
+  closeActiveStream();
+  closeMultiPartStream();
+  const mpSec = $("#multiPartSection");
+  if (mpSec) mpSec.style.display = "none";
+  state.currentQuery = trimmed;
+  state.currentQueryKey = "";
+  state.currentTiers = [];
+  state.lastTierPrices = {};
+  state.openTierDrawers.clear();
+
+  updateClearButton();
+  switchTab("search");
+  setHasSearchResults(true);
+  setFiltersOpen(false);
+  setSessionsDrawerOpen(false);
+  setSupplierPillsOpen(false);
+
+  const mode = $("#modeSelect").value || "auto";
+  const url = `/api/search/stream?q=${encodeURIComponent(trimmed)}&refresh=${forceRefresh ? "1" : "0"}&mode=${encodeURIComponent(mode)}`;
+
+  $("#streamBar").style.display = "block";
+  $("#streamProgressFill").style.width = "8%";
+  $("#streamQueryTitle").textContent = trimmed;
+  $("#streamStatusPill").className = "pill pill-accent";
+  $("#streamStatusPill").innerHTML = `<span class="spinner"></span>Recherche en cours…`;
+  $("#streamCachePill").style.display = "none";
+  $("#copyQuoteBtn").disabled = true;
+  updateSupplierPillsToggleLabel(0, 0, false);
+
+  const fbBanner = $("#fallbackHistoryBanner");
+  if (fbBanner) {
+    fbBanner.style.display = "none";
+    fbBanner.innerHTML = "";
+  }
+
+  $("#resultsContainer").innerHTML = `
+    <div class="empty-state compact-empty">
+      <h2>Interrogation parallèle des fournisseurs…</h2>
+      <p>Les tarifs s'affichent dès la première réponse fournisseur et s'affinent automatiquement.</p>
+    </div>
+  `;
+
+  const es = new EventSource(url);
+  state.eventSource = es;
+
+  es.addEventListener("init", (ev) => {
+    const data = JSON.parse(ev.data);
+    state.currentPartLabel = data.part_label;
+    state.currentDeviceModel = data.device_model;
+    state.currentQueryKey = data.query_key || "";
+    state.currentMode = data.mode;
+
+    $("#streamQueryTitle").textContent = `${data.part_label} — ${data.device_model.toUpperCase()}`;
+    $("#demoNoticeBanner").style.display = data.mode === "demo" ? "flex" : "none";
+
+    // Lancer en parallèle (non bloquant) la photo HD Face Avant/Arrière et l'historique indexé
+    if (data.device_model) {
+      loadDeviceVisual(data.device_model, false);
+    }
+    if (data.query_key) {
+      loadPriceHistory(data.query_key);
+    }
+
+    const pillsHtml = data.suppliers
+      .map(
+        (s) => `
+        <div class="sup-pill" id="sup-pill-${esc(s.id)}" data-status="loading">
+          <span class="sup-pill-name">${esc(s.name)}</span>
+          <span class="sup-pill-state mono"><span class="spinner"></span>En cours…</span>
+        </div>
+      `
+      )
+      .join("");
+    $("#supplierPills").innerHTML = pillsHtml;
+    updateSupplierPillsToggleLabel(0, data.suppliers.length, false);
+  });
+
+  es.addEventListener("cache_hit", (ev) => {
+    const data = JSON.parse(ev.data);
+    $("#streamCachePill").style.display = "inline-flex";
+    $("#streamCachePill").textContent = `Cache (${relativeTimeFr(data.cached_at)}) · actualisation live…`;
+    if (data.tiers && data.tiers.length > 0) {
+      renderTiers(data.tiers, { fromCache: true });
+    }
+  });
+
+  es.addEventListener("supplier_update", (ev) => {
+    const data = JSON.parse(ev.data);
+    const pct = Math.round((data.completed_suppliers / Math.max(1, data.total_suppliers)) * 100);
+    $("#streamProgressFill").style.width = `${pct}%`;
+
+    const pill = document.getElementById(`sup-pill-${data.supplier_id}`);
+    if (pill) {
+      pill.dataset.status = data.status;
+      const stateEl = pill.querySelector(".sup-pill-state");
+      if (data.status === "ok") {
+        stateEl.textContent = `${data.offers_added} offre${data.offers_added > 1 ? "s" : ""} · ${data.latency_ms} ms`;
+      } else if (data.status === "auth_required" || data.status === "blocked") {
+        stateEl.textContent = "Se connecter →";
+        pill.style.cursor = "pointer";
+        pill.onclick = () => {
+          const sup = state.suppliers.find((s) => s.id === data.supplier_id);
+          if (sup) openSessionModal(sup);
+        };
+      } else if (data.status === "timeout") {
+        stateEl.textContent = "Timeout";
+      } else if (data.status === "empty") {
+        stateEl.textContent = `0 offre · ${data.latency_ms} ms`;
+      } else {
+        stateEl.textContent = "Erreur";
+      }
+      pill.title = data.message || "";
+    }
+
+    $("#streamStatusPill").className = "pill pill-accent";
+    $("#streamStatusPill").innerHTML = `<span class="spinner"></span>${data.completed_suppliers}/${data.total_suppliers} fournisseurs · ${data.elapsed_ms} ms`;
+    updateSupplierPillsToggleLabel(
+      data.completed_suppliers,
+      data.total_suppliers,
+      data.completed_suppliers >= data.total_suppliers
+    );
+
+    if (data.tiers && data.tiers.length > 0) {
+      renderTiers(data.tiers, { fromCache: false });
+    }
+  });
+
+  es.addEventListener("done", (ev) => {
+    const data = JSON.parse(ev.data);
+    closeActiveStream();
+    $("#streamProgressFill").style.width = "100%";
+    loadSuppliers();
+    loadQuickAccess();
+    if (state.activeTab === "history") loadHistoryAndCache();
+
+    const totalPills = $$("#supplierPills .sup-pill").length;
+    updateSupplierPillsToggleLabel(totalPills, totalPills, true);
+
+    const qKey = data.query_key || state.currentQueryKey;
+    if (qKey) {
+      state.currentQueryKey = qKey;
+      loadPriceHistory(qKey);
+    }
+
+    const isFallback = Boolean(data.fallback_history && data.tiers && data.tiers.length > 0);
+    const firstTxt = data.first_result_ms ? `1er prix en ${data.first_result_ms} ms · ` : "";
+    $("#streamStatusPill").className = data.total_offers > 0 ? "pill pill-green" : "pill pill-amber";
+    if (data.total_offers > 0) {
+      $("#streamStatusPill").textContent = `Terminé · ${firstTxt}${data.total_offers} offres (${data.elapsed_ms} ms)`;
+    } else if (isFallback) {
+      $("#streamStatusPill").textContent = `0 offre live · Derniers prix connus (${formatDateFr(data.fallback_recorded_at)})`;
+    } else {
+      $("#streamStatusPill").textContent = `Terminé · Aucune offre tarifée (${data.elapsed_ms} ms)`;
+    }
+
+    if ($("#streamCachePill").style.display !== "none") {
+      $("#streamCachePill").textContent = "Cache mis à jour";
+    }
+
+    if (isFallback) {
+      const fb = $("#fallbackHistoryBanner");
+      if (fb) {
+        fb.style.display = "flex";
+        fb.innerHTML = `
+          <div>
+            <strong>Aucune offre fournisseur disponible en direct</strong> — affichage du <strong>dernier prix médian enregistré</strong> dans votre base locale (relevé du <strong>${esc(formatDateFr(data.fallback_recorded_at))}</strong>), recalculé avec vos règles de marge actuelles.
+          </div>
+          <span class="pill pill-amber">Base historique</span>
+        `;
+      }
+      renderTiers(data.tiers, { fromCache: false, fromHistoryFallback: true });
+    } else if (!data.tiers || data.tiers.length === 0) {
+      $("#resultsContainer").innerHTML = `
+        <div class="empty-state">
+          <h2>Aucun tarif trouvé pour « ${esc(trimmed)} »</h2>
+          <p>
+            Vérifiez l'orthographe du modèle ou connectez vos comptes fournisseurs B2B dans l'onglet
+            <strong>Fournisseurs</strong> (ou passez en <strong>Mode Démo</strong> pour tester l'interface).
+          </p>
+        </div>
+      `;
+    }
+  });
+
+  es.onerror = () => {
+    closeActiveStream();
+    $("#streamStatusPill").className = "pill pill-red";
+    $("#streamStatusPill").textContent = "Connexion interrompue";
+  };
+}
+
+function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } = {}) {
+  state.currentTiers = tiers;
+  $("#copyQuoteBtn").disabled = tiers.length === 0;
+
+  const html = `
+    <div class="tiers-grid">
+      ${tiers
+        .map((tier) => {
+          const prev = state.lastTierPrices[tier.quality_tier];
+          const changed =
+            prev !== undefined &&
+            (prev.client !== tier.client_price_ttc || prev.median !== tier.median_supplier_ht);
+          state.lastTierPrices[tier.quality_tier] = {
+            client: tier.client_price_ttc,
+            median: tier.median_supplier_ht,
+          };
+
+          const isRecommended =
+            tier.quality_tier === "oled_compatible" || tier.quality_tier === "sans_message";
+          const isFallbackTier = Boolean(tier.is_history_fallback || fromHistoryFallback);
+          const badgeClass =
+            tier.badge === "Officiel"
+              ? "pill-accent"
+              : tier.badge === "Recommandé"
+              ? "pill-green"
+              : tier.badge === "Dalle origine"
+              ? "pill-amber"
+              : "pill-neutral";
+
+          const isOpen = state.openTierDrawers.has(tier.quality_tier);
+          const rangeTxt =
+            tier.min_supplier_ht === tier.max_supplier_ht
+              ? fmtEurExact(tier.min_supplier_ht)
+              : `${fmtEurExact(tier.min_supplier_ht)} – ${fmtEurExact(tier.max_supplier_ht)}`;
+
+          const offersHtml = (tier.offers || [])
+            .map((o) => {
+              const supObj = state.suppliers.find((s) => s.id === o.supplier_id);
+              const fallbackSearch = supObj
+                ? supObj.search_url.replace("{query}", encodeURIComponent(state.currentQuery || o.product_title))
+                : "";
+              const href = o.product_url || fallbackSearch;
+              const stockLabel = o.in_stock ? "En stock" : "Rupture";
+              const stockStyle = o.in_stock
+                ? "color:#0F7A52; background:#ECFDF5; border:1px solid #A7F3D0;"
+                : "color:#B91C1C; background:#FEF2F2; border:1px solid #FECACA;";
+
+              const brandName = o.part_brand || "Non précisée";
+              const brandKnown = Boolean(o.part_brand_known);
+              const brandBadge = brandKnown
+                ? `<span class="offer-brand-badge known" title="Marque pièce reconnue">Marque : <strong>${esc(brandName)}</strong></span>`
+                : `<span class="offer-brand-badge unknown" title="Marque non reconnue ou absente du titre — cliquez pour vérifier l'annonce">⚠ Marque : <strong>${esc(brandName)}</strong></span>`;
+              const specsBadge = o.part_specs
+                ? `<span class="offer-spec-badge" title="Technologie / spécification détectée dans l'annonce">${esc(o.part_specs)}</span>`
+                : "";
+              const refBadge = o.part_ref
+                ? `<span class="offer-ref-badge mono" title="Numéro d'identification / référence pièce">Réf. ${esc(o.part_ref)}</span>`
+                : "";
+
+              return `
+              <a class="offer-row" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${stockLabel} chez ${esc(o.supplier_name)} — cliquer pour ouvrir l'article">
+                <div class="offer-info">
+                  <div class="offer-meta-row">
+                    <span class="stock-dot ${o.in_stock ? "in" : "out"}" title="${stockLabel}"></span>
+                    <span class="offer-sup">${esc(o.supplier_name)}</span>
+                    <span style="font-size:10px; font-weight:700; padding:1px 6px; border-radius:999px; ${stockStyle}">${stockLabel}</span>
+                  </div>
+                  <div class="offer-brand-row">
+                    ${brandBadge}
+                    ${specsBadge}
+                    ${refBadge}
+                  </div>
+                  <span class="offer-title">${esc(o.product_title)}</span>
+                </div>
+                <span class="offer-price mono">${fmtEurExact(o.price_ht)} HT<span class="offer-ext" aria-hidden="true">↗</span></span>
+              </a>
+            `;
+            })
+            .join("");
+
+          const tierBrands = Array.isArray(tier.brands) ? tier.brands : [];
+          const brandsStripHtml =
+            !isFallbackTier && tierBrands.length > 0
+              ? `
+                <div class="tier-brands-strip tech-only">
+                  <span class="tier-brands-label">Marques :</span>
+                  <div class="tier-brands-list">
+                    ${tierBrands
+                      .map((b) =>
+                        b.known
+                          ? `<span class="offer-brand-badge known">${esc(b.name)}${b.count > 1 ? ` <small>×${b.count}</small>` : ""}</span>`
+                          : `<span class="offer-brand-badge unknown" title="Marque non reconnue ou non précisée — vérifier l'annonce">⚠ ${esc(b.name)}${b.count > 1 ? ` <small>×${b.count}</small>` : ""}</span>`
+                      )
+                      .join("")}
+                  </div>
+                </div>
+              `
+              : "";
+
+          const footHtml = isFallbackTier
+            ? `
+              <div class="tier-history-note tech-only">
+                Dernier médian enregistré le <strong>${esc(formatDayFr(tier.recorded_day))}</strong> (${tier.supplier_count} fourn. · HT ${rangeTxt})
+              </div>
+            `
+            : `
+              <div class="tier-foot tech-only">
+                <span>
+                  <strong>${tier.supplier_count}</strong> fourn. (${tier.offer_count} offre${tier.offer_count > 1 ? "s" : ""}) · HT ${rangeTxt}
+                </span>
+                <button type="button" class="offers-toggle" data-toggle-tier="${esc(tier.quality_tier)}">
+                  ${isOpen ? "Masquer ▲" : "Détails ▼"}
+                </button>
+              </div>
+              <div class="offers-list tech-only ${isOpen ? "open" : ""}" id="offers-${esc(tier.quality_tier)}">
+                ${offersHtml}
+              </div>
+            `;
+
+          const trend = tier.price_trend;
+          let trendHtml = "";
+          if (trend && trend.baseline_ht > 0) {
+            const sign = trend.delta_pct > 0 ? "+" : "";
+            const pctStr = `${sign}${Number(trend.delta_pct).toFixed(0)} %`;
+            if (trend.direction === "down") {
+              trendHtml = `<span class="price-trend-badge down tech-only" title="Baisse par rapport au ${esc(formatDayFr(trend.baseline_day))} (${fmtEurExact(trend.baseline_ht)} HT)">▼ ${pctStr} (30 j)</span>`;
+            } else if (trend.direction === "up") {
+              trendHtml = `<span class="price-trend-badge up tech-only" title="Hausse par rapport au ${esc(formatDayFr(trend.baseline_day))} (${fmtEurExact(trend.baseline_ht)} HT) — vérifiez votre marge">▲ ${pctStr} (30 j) · Attention</span>`;
+            } else {
+              trendHtml = `<span class="price-trend-badge flat tech-only" title="Prix stable depuis le ${esc(formatDayFr(trend.baseline_day))} (${fmtEurExact(trend.baseline_ht)} HT)">● Stable (30 j)</span>`;
+            }
+          }
+
+          const netMargin =
+            tier.net_margin_ttc !== undefined ? Number(tier.net_margin_ttc) : Number(tier.margin_ttc);
+          const netPct = tier.net_margin_pct !== undefined ? Number(tier.net_margin_pct) : 0;
+          const shipTtc = Number(tier.shipping_ttc || 0);
+          const savEur = Number(tier.warranty_reserve_eur || 0);
+          const savPct = Number(tier.warranty_reserve_pct || 0);
+          const netCls = netMargin < 0 ? "neg-margin" : netMargin < 15 ? "low-margin" : "";
+          const netWarn = netMargin < 15 ? " ⚠" : "";
+          const netMarginHtml = `
+            <div class="net-margin-bar tech-only ${netCls}" title="Marge nette réelle après déduction du port TTC et de la provision casse/SAV">
+              <div class="net-margin-left">
+                <span class="net-margin-title">Marge nette réelle${netWarn}</span>
+                <span class="net-margin-breakdown">Port −${fmtEurExact(shipTtc)} · SAV (${savPct}%) −${fmtEurExact(savEur)}</span>
+              </div>
+              <span class="net-margin-val mono">${netMargin >= 0 ? "+" : ""}${fmtEurExact(netMargin)} (${netPct.toFixed(0)} %)</span>
+            </div>
+          `;
+
+          const inCart = state.cart.some(
+            (c) => c.query_key === state.currentQueryKey && c.quality_tier === tier.quality_tier
+          );
+
+          return `
+            <article class="tier-card ${isRecommended ? "tier-recommended" : ""}">
+              <div class="tier-head">
+                <div>
+                  <h2 class="tier-title">${esc(tier.label)}</h2>
+                  <p class="tier-desc">${esc(tier.description)}</p>
+                </div>
+                <div class="tier-head-badges">
+                  <span class="pill ${badgeClass}">${esc(tier.badge)}</span>
+                  ${trendHtml}
+                </div>
+              </div>
+
+              <div class="client-price-box ${changed && !fromCache ? "price-updated" : ""}">
+                <div class="client-price-val mono">${fmtEur(tier.client_price_ttc)}</div>
+                <div class="client-price-meta">
+                  <div class="client-price-label">Prix client TTC</div>
+                  <div class="client-price-sub">${isFallbackTier ? "Tarif historique indicatif" : "Pose comprise"}</div>
+                </div>
+              </div>
+
+              <div class="tier-margin-line tech-only ${netCls}" title="Marge nette réelle après port et provision SAV">
+                <span>Marge nette${netWarn}</span>
+                <strong class="mono">${netMargin >= 0 ? "+" : ""}${fmtEurExact(netMargin)} · ${netPct.toFixed(0)} %</strong>
+              </div>
+
+              <button type="button" class="btn btn-sm tier-add-cart-btn ${inCart ? "in-cart" : ""}" data-add-cart="${esc(tier.quality_tier)}">
+                ${inCart ? "✓ Dans le devis" : "+ Ajouter au devis"}
+              </button>
+
+              <details class="tech-details tech-only" ${state.techDetailsOpen || isOpen ? "open" : ""}>
+                <summary>Détails technicien</summary>
+                <div class="tech-metrics">
+                  <div class="metric-cell">
+                    <span class="metric-k">Médian HT</span>
+                    <span class="metric-v mono">${fmtEurExact(tier.median_supplier_ht)}</span>
+                  </div>
+                  <div class="metric-cell">
+                    <span class="metric-k">Achat TTC</span>
+                    <span class="metric-v mono">${fmtEurExact(tier.cost_ttc)}</span>
+                  </div>
+                  <div class="metric-cell">
+                    <span class="metric-k">Marge brute</span>
+                    <span class="metric-v mono margin">+${fmtEurExact(tier.margin_ttc)}</span>
+                  </div>
+                </div>
+                ${netMarginHtml}
+                ${brandsStripHtml}
+                ${footHtml}
+              </details>
+            </article>
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+
+  $("#resultsContainer").innerHTML = html;
+
+  $$("[data-toggle-tier]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.toggleTier;
+      const list = document.getElementById(`offers-${key}`);
+      const open = list.classList.toggle("open");
+      if (open) state.openTierDrawers.add(key);
+      else state.openTierDrawers.delete(key);
+      btn.textContent = open ? "Masquer ▲" : "Détails ▼";
+    });
+  });
+
+  $$("[data-add-cart]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      addTierToCart(btn.dataset.addCart);
+    });
+  });
+
+  $$(".tech-details").forEach((d) => {
+    d.addEventListener("toggle", () => {
+      state.techDetailsOpen = d.open;
+      $$(".tech-details").forEach((o) => {
+        if (o !== d && o.open !== d.open) o.open = d.open;
+      });
+    });
+  });
+}
+
+function isOriginalQualityTier(itemOrTier) {
+  return String(itemOrTier?.quality_tier || "").toLowerCase() === "original";
+}
+
+function buildWarrantyNoticeText(items = []) {
+  const list = Array.isArray(items) ? items : [];
+  const originalCount = list.filter((it) => isOriginalQualityTier(it)).length;
+  if (list.length > 0 && originalCount === list.length) {
+    return "Tarif indicatif TTC valable 7 jours — Garantie atelier Station M incluse (remplacement par pièce d'origine uniquement).";
+  }
+  if (originalCount > 0 && originalCount < list.length) {
+    return "Tarif indicatif TTC valable 7 jours — Garantie atelier Station M applicable uniquement sur la/les pièce(s) d'origine (hors pièces compatibles).";
+  }
+  return "Tarif indicatif TTC valable 7 jours — Garantie atelier applicable uniquement en cas de remplacement par une pièce d'origine (non incluse sur pièce compatible).";
+}
+
+function copyCustomerQuote() {
+  if (!state.currentTiers.length) return;
+  const shop = state.settings.shop_name || "STATION M";
+  const lines = [
+    `${shop} — Devis réparation (${state.currentPartLabel} ${state.currentDeviceModel.toUpperCase()}) :`,
+    "",
+    ...state.currentTiers.map(
+      (t) => `• ${t.short_label} : ${fmtEur(t.client_price_ttc)} TTC (pose comprise)`
+    ),
+    "",
+    "Tarif indicatif TTC valable 7 jours — Garantie atelier Station M applicable uniquement en cas de remplacement par une pièce d'origine.",
+    "47 Rue du Maréchal Foch, 78250 Meulan-en-Yvelines · 01 86 10 14 83",
+  ];
+  navigator.clipboard
+    .writeText(lines.join("\n"))
+    .then(() => toast("Devis client copié dans le presse-papiers", "ok"))
+    .catch(() => toast("Impossible de copier automatiquement", "err"));
+}
+
+/* ── Multi-Part Repair Cart (Panier Réparation + Remise Pack Auto) ──────────── */
+
+const CART_STORAGE_KEY = "station_m_repair_cart_v1";
+
+function loadCartFromStorage() {
+  try {
+    const raw = localStorage.getItem(CART_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed.items)) state.cart = parsed.items;
+    if (typeof parsed.bundleEnabled === "boolean") state.cartBundleEnabled = parsed.bundleEnabled;
+    if (typeof parsed.bundleDiscount === "number" && parsed.bundleDiscount >= 0) {
+      state.cartBundleDiscount = parsed.bundleDiscount;
+    }
+  } catch {
+    state.cart = [];
+  }
+}
+
+function saveCartToStorage() {
+  try {
+    localStorage.setItem(
+      CART_STORAGE_KEY,
+      JSON.stringify({
+        items: state.cart,
+        bundleEnabled: state.cartBundleEnabled,
+        bundleDiscount: state.cartBundleDiscount,
+      })
+    );
+  } catch {
+    // ignore storage quota error
+  }
+}
+
+function pulseRepairCartDock() {
+  const panel = $("#repairCartPanel");
+  if (!panel || !state.cart.length) return;
+  panel.classList.remove("pulse");
+  void panel.offsetWidth;
+  panel.classList.add("pulse");
+  setTimeout(() => panel.classList.remove("pulse"), 460);
+}
+
+function addTierToCart(qualityTier) {
+  const tier = state.currentTiers.find((t) => t.quality_tier === qualityTier);
+  if (!tier) return;
+
+  const qKey = state.currentQueryKey || `${state.currentPartLabel}:${state.currentDeviceModel}`;
+  const item = {
+    id: `${qKey}::${tier.quality_tier}`,
+    query_key: qKey,
+    part_label: state.currentPartLabel || "Pièce",
+    device_model: state.currentDeviceModel || state.currentQuery,
+    quality_tier: tier.quality_tier,
+    quality_label: tier.short_label || tier.label,
+    client_price_ttc: Number(tier.client_price_ttc || 0),
+    cost_ttc: Number(tier.cost_ttc || 0),
+    shipping_ttc: Number(tier.shipping_ttc || 0),
+    warranty_reserve_eur: Number(tier.warranty_reserve_eur || 0),
+    median_ht: Number(tier.median_supplier_ht || 0),
+  };
+
+  // If the same part+model (query_key) is already in the cart, update its quality tier cleanly;
+  // otherwise append as a new repair item (e.g. Écran + Batterie).
+  const existingIdx = state.cart.findIndex((c) => c.query_key === qKey);
+  if (existingIdx >= 0) {
+    if (state.cart[existingIdx].quality_tier === tier.quality_tier) {
+      state.cart.splice(existingIdx, 1);
+      toast(`Retiré du panier : ${item.part_label} (${item.quality_label})`, "");
+    } else {
+      state.cart[existingIdx] = item;
+      toast(`Gamme mise à jour dans le panier : ${item.quality_label}`, "ok");
+    }
+  } else {
+    state.cart.push(item);
+    toast(`Ajouté au panier : ${item.part_label} ${item.device_model.toUpperCase()}`, "ok");
+  }
+
+  saveCartToStorage();
+  renderRepairCart();
+  pulseRepairCartDock();
+  if (state.currentTiers.length) {
+    renderTiers(state.currentTiers, { fromCache: true });
+  }
+}
+
+function removeCartItem(index) {
+  if (index < 0 || index >= state.cart.length) return;
+  state.cart.splice(index, 1);
+  saveCartToStorage();
+  renderRepairCart();
+  if (state.currentTiers.length) {
+    renderTiers(state.currentTiers, { fromCache: true });
+  }
+  if (state.multiPartModel) {
+    renderMultiPartGrid();
+  }
+}
+
+function clearCart() {
+  state.cart = [];
+  saveCartToStorage();
+  renderRepairCart();
+  if (state.currentTiers.length) {
+    renderTiers(state.currentTiers, { fromCache: true });
+  }
+  if (state.multiPartModel) {
+    renderMultiPartGrid();
+  }
+}
+
+function computeCartSummary() {
+  const count = state.cart.length;
+  const subtotalTtc = state.cart.reduce((s, it) => s + Number(it.client_price_ttc || 0), 0);
+  const perExtra = state.cartBundleEnabled ? Math.max(0, Number(state.cartBundleDiscount || 0)) : 0;
+  const rawDiscount = count >= 2 ? perExtra * (count - 1) : 0;
+  const bundleDiscount = Math.min(rawDiscount, Math.max(0, subtotalTtc - 10));
+  const totalTtc = Math.max(0, Math.round((subtotalTtc - bundleDiscount) * 100) / 100);
+
+  const totalCostTtc = state.cart.reduce((s, it) => s + Number(it.cost_ttc || 0), 0);
+  const totalSav = state.cart.reduce((s, it) => s + Number(it.warranty_reserve_eur || 0), 0);
+  // Shared single supplier shipment across bundled parts (instead of charging shipping N times)
+  const sharedShipping = count > 0 ? Math.max(...state.cart.map((it) => Number(it.shipping_ttc || 0))) : 0;
+  const netMarginTtc = Math.round((totalTtc - totalCostTtc - sharedShipping - totalSav) * 100) / 100;
+  const netMarginPct = totalTtc > 0 ? Math.round((netMarginTtc / totalTtc) * 1000) / 10 : 0;
+
+  return {
+    count,
+    subtotalTtc,
+    bundleDiscount,
+    totalTtc,
+    totalCostTtc,
+    sharedShipping,
+    totalSav,
+    netMarginTtc,
+    netMarginPct,
+  };
+}
+
+function renderRepairCart() {
+  const panel = $("#repairCartPanel");
+  if (!panel) return;
+  if (!state.cart.length) {
+    panel.style.display = "none";
+    document.body.classList.remove("has-cart-dock");
+    setCartExpanded(false);
+    renderPrintQuoteSheet();
+    return;
+  }
+
+  panel.style.display = "flex";
+  document.body.classList.toggle("has-cart-dock", state.activeTab === "search");
+  setCartExpanded(state.cartExpanded);
+
+  const sum = computeCartSummary();
+  $("#cartCountPill").textContent = `${sum.count} pièce${sum.count > 1 ? "s" : ""}`;
+
+  const dockTotal = $("#cartDockTotal");
+  if (dockTotal) dockTotal.textContent = `${fmtEur(sum.totalTtc)} TTC`;
+
+  const dockDisc = $("#cartDockDiscount");
+  if (dockDisc) {
+    if (sum.bundleDiscount > 0) {
+      dockDisc.textContent = `Remise −${fmtEur(sum.bundleDiscount)}`;
+      dockDisc.style.display = "inline-flex";
+    } else {
+      dockDisc.style.display = "none";
+    }
+  }
+
+  const netPillClass = sum.netMarginTtc < 15 ? "pill-amber" : "pill-green";
+  const dockMargin = $("#cartDockMargin");
+  if (dockMargin) {
+    dockMargin.className = `pill ${netPillClass} tech-only`;
+    dockMargin.textContent = `Marge ${sum.netMarginTtc >= 0 ? "+" : ""}${fmtEurExact(sum.netMarginTtc)}`;
+    dockMargin.style.display = "inline-flex";
+  }
+
+  const toggleEl = $("#cartBundleToggle");
+  const amtEl = $("#cartBundleAmount");
+  if (toggleEl) toggleEl.checked = state.cartBundleEnabled;
+  if (amtEl && document.activeElement !== amtEl) amtEl.value = String(state.cartBundleDiscount);
+
+  $("#repairCartItems").innerHTML = state.cart
+    .map(
+      (it, idx) => `
+      <div class="cart-item-row">
+        <div class="cart-item-info">
+          <div class="cart-item-title">${esc(it.part_label)} — ${esc(it.device_model.toUpperCase())}</div>
+          <div class="cart-item-sub">
+            ${esc(it.quality_label)}
+            <span class="tech-only"> · Médian HT ${fmtEurExact(it.median_ht)} · Achat TTC ${fmtEurExact(it.cost_ttc)}</span>
+          </div>
+        </div>
+        <div class="cart-item-right">
+          <span class="cart-item-price mono">${fmtEur(it.client_price_ttc)}</span>
+          <button type="button" class="cart-remove-btn" data-remove-cart="${idx}" title="Retirer cette pièce">×</button>
+        </div>
+      </div>
+    `
+    )
+    .join("");
+
+  $("#repairCartTotals").innerHTML = `
+    <div class="cart-totals-left">
+      ${sum.bundleDiscount > 0 ? `<span>Sous-total : <strong class="mono">${fmtEur(sum.subtotalTtc)}</strong></span><span class="pill pill-green">Remise pack : −${fmtEur(sum.bundleDiscount)}</span>` : ""}
+      <span class="tech-only">Achat pièces TTC : <strong class="mono">${fmtEurExact(sum.totalCostTtc)}</strong> (Port ${fmtEurExact(sum.sharedShipping)} · SAV ${fmtEurExact(sum.totalSav)})</span>
+      <span class="pill ${netPillClass} tech-only">Marge nette réelle : ${sum.netMarginTtc >= 0 ? "+" : ""}${fmtEurExact(sum.netMarginTtc)} (${sum.netMarginPct.toFixed(0)} %)</span>
+    </div>
+    <div class="cart-totals-right">
+      <span style="font-size:12px; font-weight:700; color:var(--ink-500); text-transform:uppercase;">Total Client TTC (pose comprise)</span>
+      <span class="cart-grand-total mono">${fmtEur(sum.totalTtc)}</span>
+    </div>
+  `;
+
+  $$("[data-remove-cart]").forEach((btn) => {
+    btn.addEventListener("click", () => removeCartItem(Number(btn.dataset.removeCart)));
+  });
+
+  renderPrintQuoteSheet();
+}
+
+function buildCartQuoteText() {
+  const shop = state.settings.shop_name || "STATION M";
+  const sum = computeCartSummary();
+  const headerTitle =
+    state.cart.length > 1
+      ? `${shop} — Devis réparation multi-pièces :`
+      : `${shop} — Devis réparation :`;
+  const lines = [
+    headerTitle,
+    "",
+    ...state.cart.map(
+      (it) => `• ${it.part_label} ${it.device_model.toUpperCase()} (${it.quality_label}) : ${fmtEur(it.client_price_ttc)} TTC`
+    ),
+    "",
+  ];
+  if (sum.bundleDiscount > 0) {
+    lines.push(`Sous-total : ${fmtEur(sum.subtotalTtc)} TTC`);
+    lines.push(`Remise pack multi-pièces : -${fmtEur(sum.bundleDiscount)} TTC`);
+  }
+  lines.push(`TOTAL CLIENT TTC (pose comprise) : ${fmtEur(sum.totalTtc)}`);
+  lines.push("");
+  lines.push(buildWarrantyNoticeText(state.cart));
+  lines.push("47 Rue du Maréchal Foch, 78250 Meulan-en-Yvelines · 01 86 10 14 83");
+  return lines.join("\n");
+}
+
+function copyCartQuote() {
+  if (!state.cart.length) return;
+  navigator.clipboard
+    .writeText(buildCartQuoteText())
+    .then(() => toast("Devis multi-pièces copié dans le presse-papiers", "ok"))
+    .catch(() => toast("Impossible de copier automatiquement", "err"));
+}
+
+function openCartWhatsApp() {
+  if (!state.cart.length) return;
+  const url = `https://wa.me/?text=${encodeURIComponent(buildCartQuoteText())}`;
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+function renderPrintQuoteSheet() {
+  const sheet = $("#printQuoteSheet");
+  if (!sheet) return;
+
+  const hasCart = state.cart.length > 0;
+  const hasTiers = !hasCart && state.currentTiers.length > 0;
+  if (!hasCart && !hasTiers) {
+    sheet.innerHTML = "";
+    return;
+  }
+
+  const now = new Date();
+  const validUntil = new Date(now.getTime() + 7 * 86400 * 1000);
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const quoteNum = `SM-${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}`;
+  const dateStr = `${pad2(now.getDate())}/${pad2(now.getMonth() + 1)}/${now.getFullYear()}`;
+  const validStr = `${pad2(validUntil.getDate())}/${pad2(validUntil.getMonth() + 1)}/${validUntil.getFullYear()}`;
+  const shopName = String(state.settings.shop_name || "STATION M").toUpperCase();
+  const tvaRate = Number(state.settings.tva_rate || 20);
+  const tvaFactor = 1 + tvaRate / 100;
+
+  let modelsText = "";
+  let interventionSub = "";
+  let rowsHtml = "";
+  let totalsHtml = "";
+  let warrantyNotice = "";
+
+  if (hasCart) {
+    const sum = computeCartSummary();
+    const totalTtc = sum.totalTtc;
+    const totalHt = Math.round((totalTtc / tvaFactor) * 100) / 100;
+    const tvaAmount = Math.round((totalTtc - totalHt) * 100) / 100;
+    const models = [...new Set(state.cart.map((it) => String(it.device_model || "").trim().toUpperCase()).filter(Boolean))];
+    modelsText = models.length ? models.join(" · ") : "Smartphone";
+    interventionSub = `${sum.count} intervention${sum.count > 1 ? "s" : ""} · Main-d'œuvre et pose comprises`;
+
+    rowsHtml = state.cart
+      .map((it) => {
+        const orig = isOriginalQualityTier(it);
+        const wBadge = orig
+          ? '<span class="pq-warranty-badge is-included">Incluse (origine)</span>'
+          : '<span class="pq-warranty-badge is-excluded">Non incluse</span>';
+        return `
+          <tr>
+            <td>
+              <div class="pq-item-title">${esc(it.part_label)} — ${esc(String(it.device_model || "").toUpperCase())}</div>
+              <div class="pq-item-sub">Pose et main-d'œuvre atelier comprises</div>
+            </td>
+            <td>${esc(it.quality_label)}</td>
+            <td>${wBadge}</td>
+            <td class="pq-price-cell">${fmtEurExact(it.client_price_ttc)}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    totalsHtml = `
+      <div class="pq-totals-wrap">
+        <div class="pq-totals-box">
+          ${sum.bundleDiscount > 0 ? `<div class="pq-total-row"><span>Sous-total TTC</span><span>${fmtEurExact(sum.subtotalTtc)}</span></div>` : ""}
+          ${sum.bundleDiscount > 0 ? `<div class="pq-total-row is-discount"><span>Remise pack multi-pièces</span><span>−${fmtEurExact(sum.bundleDiscount)}</span></div>` : ""}
+          <div class="pq-total-row"><span>Total HT</span><span>${fmtEurExact(totalHt)}</span></div>
+          <div class="pq-total-row"><span>TVA (${tvaRate} %)</span><span>${fmtEurExact(tvaAmount)}</span></div>
+          <div class="pq-grand-total"><span>TOTAL NET À PAYER TTC</span><span>${fmtEurExact(totalTtc)}</span></div>
+        </div>
+      </div>
+    `;
+    warrantyNotice = buildWarrantyNoticeText(state.cart);
+  } else {
+    modelsText = String(state.currentDeviceModel || "Smartphone").toUpperCase();
+    interventionSub = `${state.currentPartLabel || "Réparation"} · Comparatif gammes (pose comprise)`;
+    const minTtc = Math.min(...state.currentTiers.map((t) => Number(t.client_price_ttc || 0)));
+
+    rowsHtml = state.currentTiers
+      .map((t) => {
+        const orig = isOriginalQualityTier(t);
+        const wBadge = orig
+          ? '<span class="pq-warranty-badge is-included">Incluse (origine)</span>'
+          : '<span class="pq-warranty-badge is-excluded">Non incluse</span>';
+        return `
+          <tr>
+            <td>
+              <div class="pq-item-title">${esc(state.currentPartLabel || "Réparation")} — ${esc(modelsText)}</div>
+              <div class="pq-item-sub">Pose et main-d'œuvre atelier comprises</div>
+            </td>
+            <td>${esc(t.short_label || t.label)}</td>
+            <td>${wBadge}</td>
+            <td class="pq-price-cell">${fmtEurExact(t.client_price_ttc)}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    totalsHtml = `
+      <div class="pq-totals-wrap">
+        <div class="pq-totals-box">
+          <div class="pq-total-row"><span>Validité du devis</span><span>7 jours</span></div>
+          <div class="pq-total-row"><span>TVA incluse</span><span>${tvaRate} %</span></div>
+          <div class="pq-grand-total"><span>À PARTIR DE TTC</span><span>${fmtEurExact(minTtc)}</span></div>
+        </div>
+      </div>
+    `;
+    warrantyNotice =
+      "Tarif indicatif TTC valable 7 jours — Garantie atelier Station M applicable uniquement en cas de remplacement par une pièce d'origine.";
+  }
+
+  sheet.innerHTML = `
+    <div class="pq-top">
+      <div class="pq-header">
+        <div class="pq-brand">
+          <svg class="pq-logo" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <rect width="200" height="200" rx="52" fill="#0E2C63" />
+            <path d="M48 134V62H68L100 105L132 62H152V134H132V92L100 132L68 92V134H48Z" fill="#FFFFFF" />
+            <rect x="48" y="148" width="104" height="10" rx="5" fill="#F0B43C" />
+          </svg>
+          <div>
+            <div class="pq-shop-name">${esc(shopName)}</div>
+            <div class="pq-shop-sub">MOBILE &amp; TECHNOLOGIE</div>
+            <div class="pq-shop-addr">
+              47 Rue du Maréchal Foch, 78250 Meulan-en-Yvelines<br />
+              Tél. 01 86 10 14 83 · contact@station-m.net · Lun–Dim 9h–21h
+            </div>
+          </div>
+        </div>
+        <div class="pq-doc-meta">
+          <div class="pq-doc-title">DEVIS DE RÉPARATION</div>
+          <div class="pq-meta-row">N° Devis : <strong>${esc(quoteNum)}</strong></div>
+          <div class="pq-meta-row">Date : <strong>${esc(dateStr)}</strong></div>
+          <div class="pq-meta-row">Valable jusqu'au : <strong>${esc(validStr)}</strong></div>
+        </div>
+      </div>
+
+      <hr class="pq-divider" />
+
+      <div class="pq-info-grid">
+        <div class="pq-info-box">
+          <div class="pq-box-label">Appareil(s) concerné(s)</div>
+          <div class="pq-model-value">${esc(modelsText)}</div>
+          <div class="pq-box-sub">${esc(interventionSub)}</div>
+        </div>
+        <div class="pq-info-box">
+          <div class="pq-box-label">Client</div>
+          <div class="pq-client-line">Nom / Prénom :</div>
+          <div class="pq-client-line">Téléphone :</div>
+        </div>
+      </div>
+
+      <table class="pq-table">
+        <thead>
+          <tr>
+            <th>Prestation / Désignation</th>
+            <th>Qualité de pièce</th>
+            <th>Garantie atelier</th>
+            <th>Montant TTC</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rowsHtml}
+        </tbody>
+      </table>
+
+      ${totalsHtml}
+    </div>
+
+    <div class="pq-bottom">
+      <div class="pq-conditions">
+        <strong>Garantie atelier Station M : uniquement applicable en cas de remplacement par une pièce d'origine (Service Pack / Origine constructeur).</strong>
+        <br />
+        ${esc(warrantyNotice)}
+        <br />
+        <em>Sous réserve de disponibilité pièce et de diagnostic complet à l'ouverture de l'appareil. Hors casse, choc ou oxydation ultérieure. Merci de sauvegarder vos données avant toute intervention.</em>
+      </div>
+
+      <div class="pq-signatures">
+        <div class="pq-sig-box">
+          <div class="pq-sig-label">Cachet Atelier ${esc(shopName)}</div>
+          <div class="pq-sig-hint">Établi le ${esc(dateStr)}</div>
+        </div>
+        <div class="pq-sig-box">
+          <div class="pq-sig-label">Signature client</div>
+          <div class="pq-sig-hint">Mention « Bon pour accord »</div>
+        </div>
+      </div>
+
+      <div class="pq-footer">
+        ${esc(shopName)} · 47 Rue du Maréchal Foch, 78250 Meulan-en-Yvelines · Tél. 01 86 10 14 83 · contact@station-m.net · Tarifs TTC pose comprise
+      </div>
+    </div>
+  `;
+}
+
+function printCartQuote() {
+  if (!state.cart.length && !state.currentTiers.length) return;
+  renderPrintQuoteSheet();
+  window.print();
+}
+
+/* ── HD Smartphone Visual Column (Front + Back Stacked + Enriched Specs) ────── */
+
+function findCatalogModelInfo(modelName) {
+  const catalog = window.STATION_M_MODELS || [];
+  const normTarget = normMatch(modelName);
+  if (!normTarget) return null;
+  for (const item of catalog) {
+    const nm = normMatch(item.model);
+    const full = normMatch(`${item.brand} ${item.model}`);
+    if (nm === normTarget || full === normTarget) return item;
+  }
+  for (const item of catalog) {
+    const full = normMatch(`${item.brand} ${item.model}`);
+    if (full.includes(normTarget) || normTarget.includes(normMatch(item.model))) return item;
+  }
+  return null;
+}
+
+function renderDeviceSpecs(specs) {
+  const el = $("#visualSpecsCard");
+  if (!el) return;
+  if (!specs || (!specs.screen && !specs.port && !specs.dimensions && !(specs.quick_cues || []).length)) {
+    el.style.display = "none";
+    el.innerHTML = "";
+    return;
+  }
+
+  const portCls = String(specs.port || "").toLowerCase().includes("lightning")
+    ? "port-lightning"
+    : "port-usbc";
+
+  const cells = [];
+  if (specs.screen) {
+    cells.push(`
+      <div class="vspec-item">
+        <span class="vspec-k">Écran</span>
+        <span class="vspec-v">${esc(specs.screen)}</span>
+      </div>
+    `);
+  }
+  if (specs.port) {
+    cells.push(`
+      <div class="vspec-item">
+        <span class="vspec-k">Connecteur</span>
+        <span class="vspec-v ${portCls}">${esc(specs.port)}${specs.year ? ` · ${esc(specs.year)}` : ""}</span>
+      </div>
+    `);
+  }
+  if (specs.dimensions) {
+    cells.push(`
+      <div class="vspec-item full">
+        <span class="vspec-k">Dimensions (H × L × Ép)</span>
+        <span class="vspec-v mono">${esc(specs.dimensions)}</span>
+      </div>
+    `);
+  }
+
+  const cues = Array.isArray(specs.quick_cues) ? specs.quick_cues : [];
+  const cuesHtml = cues.length
+    ? `<ul class="visual-cues-list">${cues.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>`
+    : "";
+
+  el.style.display = "flex";
+  el.innerHTML = `
+    ${cells.length ? `<div class="visual-specs-grid">${cells.join("")}</div>` : ""}
+    ${cuesHtml}
+  `;
+}
+
+async function loadDeviceVisual(deviceModel, forceRefresh = false) {
+  const model = (deviceModel || "").trim();
+  const ws = $("#resultsWorkspace");
+  const aside = $("#deviceVisualAside");
+  const stack = $("#visualFacesStack");
+  if (!model || !ws || !aside || !stack) return;
+
+  ws.classList.add("has-visual");
+  ws.classList.toggle("visual-hidden", Boolean(state.visualAsideHidden));
+  aside.style.display = "flex";
+  const visBtn = $("#toggleVisualAsideBtn");
+  if (visBtn) {
+    visBtn.style.display = "inline-flex";
+    visBtn.textContent = state.visualAsideHidden ? "Afficher photo" : "Masquer photo";
+    visBtn.setAttribute("aria-expanded", String(!state.visualAsideHidden));
+  }
+
+  const catalogHit = findCatalogModelInfo(model);
+  const niceTitle = catalogHit
+    ? `${catalogHit.brand} ${catalogHit.model}`.replace(/^Apple iPhone/i, "iPhone").replace(/^Samsung Samsung/i, "Samsung")
+    : model.toUpperCase();
+  $("#visualModelTitle").textContent = niceTitle;
+
+  const aliasesEl = $("#visualModelAliases");
+  const codes = (catalogHit?.aliases || []).filter((a) => /^[A-Z0-9-]{4,}$/i.test(a.trim()));
+  if (codes.length) {
+    aliasesEl.style.display = "flex";
+    aliasesEl.innerHTML = codes
+      .slice(0, 4)
+      .map((c) => `<span class="visual-alias-chip" title="Code modèle constructeur">${esc(c.toUpperCase())}</span>`)
+      .join("");
+  } else {
+    aliasesEl.style.display = "none";
+    aliasesEl.innerHTML = "";
+  }
+
+  renderDeviceSpecs(null);
+  $("#visualSourceTag").textContent = "Chargement HD…";
+  stack.innerHTML = `
+    <div class="visual-skeleton" aria-label="Chargement Face Avant"></div>
+    <div class="visual-skeleton" aria-label="Chargement Face Arrière"></div>
+  `;
+
+  // Jeton de requête dédié : seule la DERNIÈRE demande de visuel peut écrire dans le panneau.
+  // (Avant : comparaison avec state.currentDeviceModel, non mis à jour par "Tout chiffrer"/USB
+  //  → réponse jetée comme obsolète et squelette "Chargement HD…" bloqué à l'infini.)
+  const reqId = (state.visualReqSeq = (state.visualReqSeq || 0) + 1);
+  state.visualModel = model;
+  if (state.visualAbort) {
+    try { state.visualAbort.abort(); } catch { /* noop */ }
+  }
+  const ctrl = new AbortController();
+  state.visualAbort = ctrl;
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+
+  try {
+    const res = await fetch(
+      `/api/device-visual?model=${encodeURIComponent(model)}&refresh=${forceRefresh ? "1" : "0"}`,
+      { signal: ctrl.signal, cache: "no-store" }
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (reqId !== state.visualReqSeq) return; // une demande plus récente a pris la main
+    state.currentVisual = { ...data, niceTitle };
+    renderDeviceVisual(state.currentVisual);
+  } catch {
+    if (reqId !== state.visualReqSeq) return;
+    state.currentVisual = { found: false, niceTitle, front_url: "", back_url: "", specs: null };
+    renderDeviceVisual(state.currentVisual);
+  } finally {
+    clearTimeout(timer);
+    if (state.visualAbort === ctrl) state.visualAbort = null;
+  }
+}
+
+function renderDeviceVisual(data, bustCache = false) {
+  renderDeviceSpecs(data.specs || null);
+  const stack = $("#visualFacesStack");
+  const sourceEl = $("#visualSourceTag");
+  if (!stack) return;
+
+  const q = bustCache ? `?t=${Date.now()}` : "";
+  const frontUrl = data.front_url ? `${data.front_url}${q}` : "";
+  const backUrl = data.back_url ? `${data.back_url}${q}` : "";
+
+  if (!data.found || (!frontUrl && !backUrl)) {
+    sourceEl.textContent = "Aucune photo auto";
+    stack.innerHTML = `
+      <div class="visual-empty-box">
+        Photo HD non trouvée automatiquement pour <strong>${esc(data.niceTitle || state.visualModel || state.currentDeviceModel)}</strong>.<br />
+        Utilisez <strong>+ Avant</strong> / <strong>+ Arrière</strong> ci-dessous pour enregistrer une photo locale définitive.
+      </div>
+    `;
+    return;
+  }
+
+  sourceEl.textContent = data.cached
+    ? `${data.source || "Studio HD"} · Cache local`
+    : data.source || "Studio HD";
+
+  const cards = [];
+  if (frontUrl) {
+    const frontLabel = !backUrl && data.combined ? "FACE AVANT & ARRIÈRE" : "FACE AVANT";
+    cards.push(`
+      <div class="visual-face-card" data-zoom-side="front" role="button" tabindex="0" title="Cliquer pour agrandir en plein écran HD">
+        <div class="visual-face-bar">
+          <span class="visual-face-label">${frontLabel}</span>
+          <span class="visual-zoom-hint">Agrandir ⤢</span>
+        </div>
+        <img src="${esc(frontUrl)}" alt="${esc(data.niceTitle || "")} — ${frontLabel}" class="visual-face-img ${!backUrl ? "tall" : ""}" loading="eager" />
+      </div>
+    `);
+  }
+  if (backUrl) {
+    cards.push(`
+      <div class="visual-face-card" data-zoom-side="back" role="button" tabindex="0" title="Cliquer pour agrandir en plein écran HD">
+        <div class="visual-face-bar">
+          <span class="visual-face-label">FACE ARRIÈRE</span>
+          <span class="visual-zoom-hint">Agrandir ⤢</span>
+        </div>
+        <img src="${esc(backUrl)}" alt="${esc(data.niceTitle || "")} — Face arrière" class="visual-face-img" loading="eager" />
+      </div>
+    `);
+  }
+
+  stack.innerHTML = cards.join("");
+
+  stack.querySelectorAll("[data-zoom-side]").forEach((card) => {
+    const open = () => openPhotoLightbox(card.dataset.zoomSide);
+    card.addEventListener("click", open);
+    card.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        open();
+      }
+    });
+  });
+}
+
+function openPhotoLightbox(side = "front") {
+  const v = state.currentVisual;
+  if (!v || !v.found) return;
+
+  const hasBoth = Boolean(v.front_url && v.back_url);
+  const chosenSide = side === "back" && v.back_url ? "back" : "front";
+  const imgUrl = chosenSide === "back" ? v.back_url : v.front_url || v.back_url;
+  if (!imgUrl) return;
+
+  $("#lightboxTitle").textContent = v.niceTitle || (state.visualModel || state.currentDeviceModel).toUpperCase();
+  $("#lightboxSideLabel").textContent =
+    chosenSide === "back"
+      ? "FACE ARRIÈRE"
+      : !hasBoth && v.combined
+      ? "FACE AVANT & ARRIÈRE"
+      : "FACE AVANT";
+  $("#lightboxImg").src = imgUrl;
+
+  const switcher = $("#lightboxSideSwitcher");
+  if (switcher) {
+    switcher.style.display = hasBoth ? "inline-flex" : "none";
+    switcher.querySelectorAll("[data-lb-side]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.lbSide === chosenSide);
+    });
+  }
+
+  $("#photoLightboxBackdrop").classList.add("open");
+}
+
+function handleVisualFileSelected(file) {
+  const visualModel = state.visualModel || state.currentDeviceModel;
+  if (!file || !visualModel) return;
+  const side = state.pendingUploadSide || "front";
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const dataUrl = String(reader.result || "");
+      const saved = await api("/api/device-visual/upload", {
+        method: "POST",
+        body: JSON.stringify({
+          model: visualModel,
+          side,
+          image_data_url: dataUrl,
+        }),
+      });
+      state.currentVisual = {
+        ...saved,
+        niceTitle: state.currentVisual?.niceTitle || visualModel.toUpperCase(),
+      };
+      renderDeviceVisual(state.currentVisual, true);
+      toast(`Photo ${side === "back" ? "face arrière" : "face avant"} enregistrée en local`, "ok");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  };
+  reader.readAsDataURL(file);
+}
+
+/* ── Indexed Price History Evolution Chart (Native SVG · 1M / 3M / 1An) ─────── */
+
+const TIER_CHART_COLORS = {
+  premier_prix: "#0E2C63",
+  oled_compatible: "#0F7A52",
+  original_recond: "#D97706",
+  original: "#2563EB",
+  compatible: "#0E2C63",
+  sans_message: "#0F7A52",
+};
+
+const FALLBACK_CHART_PALETTE = ["#0E2C63", "#0F7A52", "#D97706", "#2563EB", "#7C3AED", "#DC2626"];
+
+function colorForSeries(qualityTier, idx) {
+  return TIER_CHART_COLORS[qualityTier] || FALLBACK_CHART_PALETTE[idx % FALLBACK_CHART_PALETTE.length];
+}
+
+async function loadPriceHistory(queryKey) {
+  const key = (queryKey || state.currentQueryKey || "").trim();
+  const panel = $("#priceHistoryPanel");
+  if (!key || !panel) return;
+
+  try {
+    const data = await api(
+      `/api/price-history?query_key=${encodeURIComponent(key)}&range=${encodeURIComponent(state.historyRange)}`
+    );
+    if (state.currentQueryKey && key !== state.currentQueryKey) return;
+    state.lastHistoryData = data;
+    renderPriceHistoryChart(data);
+  } catch {
+    panel.style.display = "none";
+  }
+}
+
+function renderPriceHistoryChart(data) {
+  const panel = $("#priceHistoryPanel");
+  const summaryEl = $("#priceHistorySummary");
+  const mount = $("#priceChartMount");
+  if (!panel || !summaryEl || !mount) return;
+
+  if (!data || !data.series || data.series.length === 0) {
+    panel.style.display = "none";
+    return;
+  }
+
+  panel.style.display = "flex";
+  const isClient = state.historyMetric === "client";
+  const metricName = isClient ? "Prix Client TTC" : "Prix Médian HT";
+  const rangeLabel = state.historyRange === "1M" ? "1 mois" : state.historyRange === "1Y" ? "1 an" : "3 mois";
+  $("#priceHistoryTitle").textContent = `Évolution ${metricName} (${rangeLabel})`;
+
+  // Sync segmented buttons
+  $$("[data-history-range]").forEach((b) =>
+    b.classList.toggle("active", b.dataset.historyRange === state.historyRange)
+  );
+  $$("[data-history-metric]").forEach((b) =>
+    b.classList.toggle("active", b.dataset.historyMetric === state.historyMetric)
+  );
+
+  // Render summary pills per quality tier
+  summaryEl.innerHTML = data.series
+    .map((s, idx) => {
+      const color = colorForSeries(s.quality_tier, idx);
+      const latest = isClient ? s.latest_client : s.latest_ht;
+      const delta = isClient ? s.delta_client : s.delta_ht;
+      const deltaPct = isClient ? s.delta_client_pct : s.delta_pct;
+      const dir = delta < -0.01 ? "down" : delta > 0.01 ? "up" : "flat";
+      const sign = delta > 0 ? "+" : "";
+      const deltaTxt =
+        s.points.length <= 1
+          ? "1er relevé"
+          : `${sign}${fmtEurExact(delta)} (${sign}${Number(deltaPct).toFixed(1).replace(".", ",")} %)`;
+      return `
+        <div class="ph-series-pill">
+          <span class="ph-swatch" style="background:${color};"></span>
+          <strong>${esc(s.label)}</strong>
+          <span class="mono">${isClient ? fmtEur(latest) : fmtEurExact(latest)}</span>
+          <span class="ph-delta ${dir}">${esc(deltaTxt)}</span>
+        </div>
+      `;
+    })
+    .join("");
+
+  // Collect all unique sorted days across series
+  const allDaysSet = new Set();
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  for (const s of data.series) {
+    for (const pt of s.points) {
+      allDaysSet.add(pt.day);
+      const v = isClient ? pt.client_price_ttc : pt.median_ht;
+      if (v < minVal) minVal = v;
+      if (v > maxVal) maxVal = v;
+    }
+  }
+  const allDays = Array.from(allDaysSet).sort();
+  if (!allDays.length) {
+    mount.innerHTML = "";
+    return;
+  }
+
+  // Pad Y domain cleanly
+  if (minVal === maxVal) {
+    const pad = Math.max(5, Math.round(minVal * 0.15));
+    minVal = Math.max(0, minVal - pad);
+    maxVal = maxVal + pad;
+  } else {
+    const span = maxVal - minVal;
+    minVal = Math.max(0, Math.floor((minVal - span * 0.12) * 2) / 2);
+    maxVal = Math.ceil((maxVal + span * 0.12) * 2) / 2;
+  }
+
+  const W = 760;
+  const H = 228;
+  const padL = 58;
+  const padR = 22;
+  const padT = 18;
+  const padB = 34;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const dayToX = (day) => {
+    if (allDays.length === 1) return padL + plotW / 2;
+    const idx = allDays.indexOf(day);
+    return padL + (idx / (allDays.length - 1)) * plotW;
+  };
+  const valToY = (v) => padT + (1 - (v - minVal) / Math.max(0.01, maxVal - minVal)) * plotH;
+
+  // Horizontal Y gridlines (5 steps)
+  const yTicks = 4;
+  let gridSvg = "";
+  for (let i = 0; i <= yTicks; i++) {
+    const frac = i / yTicks;
+    const val = minVal + (maxVal - minVal) * (1 - frac);
+    const y = (padT + frac * plotH).toFixed(1);
+    const labelVal = val >= 100 ? `${Math.round(val)} €` : `${val.toFixed(0)} €`;
+    gridSvg += `
+      <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#D8DFEE" stroke-dasharray="${i === yTicks ? "" : "4 4"}" stroke-width="1" />
+      <text x="${padL - 8}" y="${Number(y) + 4}" text-anchor="end" fill="#5A6B89" font-family="Space Mono, monospace" font-size="11">${labelVal}</text>
+    `;
+  }
+
+  // X-axis date ticks (up to 6 evenly spaced labels)
+  const includeYear = state.historyRange === "1Y";
+  const maxXTicks = Math.min(6, allDays.length);
+  const xTickIndices = new Set();
+  if (allDays.length === 1) {
+    xTickIndices.add(0);
+  } else {
+    for (let i = 0; i < maxXTicks; i++) {
+      xTickIndices.add(Math.round((i / (maxXTicks - 1)) * (allDays.length - 1)));
+    }
+  }
+  let xLabelsSvg = "";
+  for (const idx of xTickIndices) {
+    const day = allDays[idx];
+    const x = dayToX(day).toFixed(1);
+    xLabelsSvg += `
+      <text x="${x}" y="${H - 10}" text-anchor="middle" fill="#5A6B89" font-family="Space Mono, monospace" font-size="10.5">${esc(formatDayFr(day, includeYear))}</text>
+    `;
+  }
+
+  // Series lines & interactive points
+  let pathsSvg = "";
+  let dotsSvg = "";
+  const pointLookup = [];
+
+  data.series.forEach((s, sIdx) => {
+    const color = colorForSeries(s.quality_tier, sIdx);
+    const coords = s.points.map((pt) => {
+      const val = isClient ? pt.client_price_ttc : pt.median_ht;
+      return {
+        x: dayToX(pt.day),
+        y: valToY(val),
+        val,
+        pt,
+        label: s.label,
+        color,
+      };
+    });
+
+    if (coords.length >= 2) {
+      const dStr = coords
+        .map((c, i) => `${i === 0 ? "M" : "L"}${c.x.toFixed(1)},${c.y.toFixed(1)}`)
+        .join(" ");
+      pathsSvg += `<path d="${dStr}" fill="none" stroke="${color}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />`;
+    }
+
+    coords.forEach((c) => {
+      const pIdx = pointLookup.length;
+      pointLookup.push(c);
+      const r = coords.length === 1 ? 6 : 4.2;
+      dotsSvg += `
+        <circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="${r}" fill="#FFFFFF" stroke="${color}" stroke-width="2.6" class="ph-dot" data-pt-idx="${pIdx}" style="cursor:pointer;" />
+      `;
+    });
+  });
+
+  const singleDayNote =
+    allDays.length === 1
+      ? `<p class="ph-note">1er relevé indexé pour cette pièce (${esc(formatDayFr(allDays[0]))}). La courbe d'évolution se tracera automatiquement au fil des prochains jours de recherche.</p>`
+      : "";
+
+  mount.innerHTML = `
+    <div class="ph-svg-wrap">
+      <svg class="ph-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Graphique d'évolution des prix">
+        ${gridSvg}
+        ${xLabelsSvg}
+        ${pathsSvg}
+        ${dotsSvg}
+      </svg>
+      <div class="ph-tooltip" id="phTooltip"></div>
+    </div>
+    ${singleDayNote}
+  `;
+
+  const wrap = mount.querySelector(".ph-svg-wrap");
+  const tooltip = mount.querySelector("#phTooltip");
+
+  mount.querySelectorAll(".ph-dot").forEach((dot) => {
+    const show = () => {
+      const info = pointLookup[Number(dot.dataset.ptIdx)];
+      if (!info || !tooltip || !wrap) return;
+      const p = info.pt;
+      tooltip.innerHTML = `
+        <div><strong>${esc(info.label)}</strong> · ${esc(formatDayFr(p.day))}</div>
+        <div>Médian HT : <span class="mono">${fmtEurExact(p.median_ht)}</span> <span style="opacity:0.75;">(${fmtEurExact(p.min_ht)}–${fmtEurExact(p.max_ht)})</span></div>
+        <div>Prix Client TTC : <span class="mono"><strong>${fmtEur(p.client_price_ttc)}</strong></span></div>
+        <div style="opacity:0.8;">${p.supplier_count} fourn. · ${p.offer_count} offre${p.offer_count > 1 ? "s" : ""}</div>
+      `;
+      tooltip.style.display = "block";
+      const wrapRect = wrap.getBoundingClientRect();
+      const dotRect = dot.getBoundingClientRect();
+      const left = Math.min(
+        Math.max(8, dotRect.left - wrapRect.left - 80),
+        Math.max(8, wrapRect.width - 195)
+      );
+      const top = Math.max(6, dotRect.top - wrapRect.top - 86);
+      tooltip.style.left = `${left}px`;
+      tooltip.style.top = `${top}px`;
+    };
+    const hide = () => {
+      if (tooltip) tooltip.style.display = "none";
+    };
+    dot.addEventListener("mouseenter", show);
+    dot.addEventListener("focus", show);
+    dot.addEventListener("mouseleave", hide);
+    dot.addEventListener("blur", hide);
+  });
+}
+
+/* ── Suppliers Management ───────────────────────────────────────────────────── */
+
+async function loadSuppliers() {
+  try {
+    state.suppliers = await api("/api/suppliers");
+    renderSessionsBar();
+    renderSuppliers();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+function isSupplierActive(s) {
+  return s.session_state === "active";
+}
+
+function isSupplierUnverified(s) {
+  return s.session_state === "unverified";
+}
+
+function formatSessionStatusLabel(s) {
+  if (!s.enabled) return "Désactivé";
+  if (s.session_state === "active") {
+    return !s.requires_auth && !s.has_session ? "Prix publics OK" : "Session vérifiée";
+  }
+  if (s.session_state === "unverified") {
+    return "À vérifier…";
+  }
+  if (s.session_state === "expired") {
+    if (s.last_status === "blocked") return "Bloqué Cloudflare";
+    if (s.last_status === "session_error") return "Injoignable";
+    return "Session expirée";
+  }
+  if (s.catalog_count > 0) return "Catalogue CSV";
+  return "Non connecté";
+}
+
+function formatSessionTooltip(s) {
+  const parts = [];
+  if (s.last_message) parts.push(s.last_message);
+  if (s.last_checked_at) parts.push(`Vérifié ${relativeTimeFr(s.last_checked_at)}`);
+  if (!parts.length) {
+    parts.push(
+      s.session_state === "active"
+        ? "Actif — cliquer pour gérer ou tester"
+        : `Cliquer pour connecter ou tester ${s.name}`
+    );
+  }
+  return parts.join(" · ");
+}
+
+function renderSessionsBar() {
+  const chipsEl = $("#sessionsQuickChips");
+  const summaryEl = $("#sessionsSummaryPill");
+  if (!chipsEl || !summaryEl) return;
+
+  const allSups = state.suppliers;
+  const enabled = allSups.filter((s) => s.enabled);
+  const disabledCount = allSups.length - enabled.length;
+  const activeCount = enabled.filter((s) => isSupplierActive(s)).length;
+  const unverifiedCount = enabled.filter((s) => isSupplierUnverified(s)).length;
+
+  summaryEl.className =
+    activeCount === enabled.length && enabled.length > 0
+      ? "pill pill-green"
+      : activeCount > 0 || unverifiedCount > 0
+      ? "pill pill-amber"
+      : "pill pill-red";
+  summaryEl.textContent = unverifiedCount > 0
+    ? `${activeCount}/${enabled.length} vérifié${activeCount > 1 ? "s" : ""} · ${unverifiedCount} en test`
+    : `${activeCount}/${enabled.length} vérifié${activeCount > 1 ? "s" : ""}`;
+
+  const topDot = $("#sessionsTopDot");
+  const topText = $("#sessionsTopText");
+  if (topDot) {
+    topDot.className =
+      activeCount === enabled.length && enabled.length > 0
+        ? "session-dot green"
+        : activeCount > 0 || unverifiedCount > 0
+        ? "session-dot amber"
+        : "session-dot red";
+  }
+  if (topText) {
+    topText.textContent =
+      unverifiedCount > 0
+        ? `${activeCount}/${enabled.length} B2B · test`
+        : `${activeCount}/${enabled.length} B2B`;
+  }
+
+  const enabledChipsHtml = enabled
+    .map((s) => {
+      const active = isSupplierActive(s);
+      const unverified = isSupplierUnverified(s);
+      const chipCls = active
+        ? "is-active"
+        : unverified
+        ? "is-unverified"
+        : "is-inactive";
+      const dotCls = active ? "green" : unverified ? "amber" : "red";
+      const statusText = formatSessionStatusLabel(s);
+      const actionText = active ? "Gérer" : unverified ? "Tester" : "Connecter →";
+      const tip = formatSessionTooltip(s);
+      return `
+        <button type="button" class="session-chip ${chipCls}" data-quick-connect="${esc(s.id)}" title="${esc(tip)}">
+          <div class="session-tile-top">
+            <span class="session-dot ${dotCls}"></span>
+            <span class="session-tile-name">${esc(s.name)}</span>
+          </div>
+          <div class="session-tile-bottom">
+            <span>${esc(statusText)}</span>
+            <span class="session-chip-cta">${esc(actionText)}</span>
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+
+  const disabledTileHtml =
+    disabledCount > 0
+      ? `
+        <button type="button" class="session-chip is-disabled-summary" id="openDisabledSuppliersBtn" title="Ouvrir l'onglet Fournisseurs pour créer un compte et activer les grossistes en attente">
+          <div class="session-tile-top">
+            <span class="session-dot neutral"></span>
+            <span class="session-tile-name">+ ${disabledCount} désactivé${disabledCount > 1 ? "s" : ""}</span>
+          </div>
+          <div class="session-tile-bottom">
+            <span>Grossistes en attente</span>
+            <span class="session-chip-cta">Gérer →</span>
+          </div>
+        </button>
+      `
+      : "";
+
+  chipsEl.innerHTML = enabledChipsHtml + disabledTileHtml;
+
+  $$("[data-quick-connect]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sup = state.suppliers.find((x) => x.id === btn.dataset.quickConnect);
+      if (sup) openSessionModal(sup);
+    });
+  });
+
+  const disabledBtn = $("#openDisabledSuppliersBtn");
+  if (disabledBtn) {
+    disabledBtn.addEventListener("click", () => {
+      switchTab("suppliers");
+    });
+  }
+}
+
+let _sessionsCheckInFlight = false;
+
+async function checkAllSessions({ quiet = false } = {}) {
+  if (_sessionsCheckInFlight) return;
+  _sessionsCheckInFlight = true;
+  const btns = [$("#checkAllSessionsBtn"), $("#checkAllSessionsBtn2")].filter(Boolean);
+  btns.forEach((b) => {
+    b.disabled = true;
+    b.textContent = "Vérification…";
+  });
+  try {
+    const results = await api("/api/suppliers/check-sessions", { method: "POST" });
+    await loadSuppliers();
+    if (!quiet) {
+      const okCount = results.filter((r) => r.active).length;
+      toast(`Vérification live terminée : ${okCount}/${results.length} fournisseur(s) fonctionnel(s)`, okCount > 0 ? "ok" : "err");
+    }
+  } catch (err) {
+    if (!quiet) toast(err.message, "err");
+  } finally {
+    _sessionsCheckInFlight = false;
+    btns.forEach((b) => {
+      b.disabled = false;
+      b.textContent = b.id === "checkAllSessionsBtn2" ? "Vérifier toutes les sessions" : "Vérifier les sessions";
+    });
+  }
+}
+
+function maybeAutoVerifySessions() {
+  const nowSec = Date.now() / 1000;
+  const needsProbe = state.suppliers.some((s) => {
+    if (!s.enabled) return false;
+    if (s.requires_auth && !s.has_session) return false;
+    if (s.session_state === "unverified") return true;
+    const ageSec = s.last_checked_at ? nowSec - Number(s.last_checked_at) : 999999;
+    return ageSec > 300; // Re-verify silently if last check is older than 5 min
+  });
+  if (needsProbe) {
+    checkAllSessions({ quiet: true });
+  }
+}
+
+function renderSuppliers() {
+  const grid = $("#suppliersGrid");
+  if (!grid) return;
+  const sortedSuppliers = [...state.suppliers].sort((a, b) => {
+    if (Boolean(a.enabled) !== Boolean(b.enabled)) {
+      return a.enabled ? -1 : 1;
+    }
+    return (a.priority ?? 999) - (b.priority ?? 999);
+  });
+  {
+    const sum = $("#suppliersSummary");
+    if (sum) {
+      const on = state.suppliers.filter((s) => s.enabled);
+      const ok = on.filter((s) => isSupplierActive(s)).length;
+      const bad = on.length - ok;
+      sum.innerHTML = `<strong class="sum-ok">${ok} prêt${ok > 1 ? "s" : ""}</strong>` +
+        (bad ? ` · <strong class="sum-bad">${bad} à reconnecter</strong>` : "") +
+        ` · ${state.suppliers.length - on.length} désactivé${state.suppliers.length - on.length > 1 ? "s" : ""}`;
+    }
+  }
+  grid.innerHTML = sortedSuppliers
+    .map((s) => {
+      const active = isSupplierActive(s);
+      const unverified = isSupplierUnverified(s);
+      const disabled = !s.enabled;
+      const dotCls = disabled ? "neutral" : active ? "green" : unverified ? "amber" : "red";
+      const borderCol = disabled
+        ? "var(--border)"
+        : active
+        ? "#6ee7b7"
+        : unverified
+        ? "#fcd34d"
+        : "rgba(252,165,165,0.75)";
+      const statusText = formatSessionStatusLabel(s);
+      const pillCls = disabled ? "pill-neutral" : active ? "pill-green" : unverified ? "pill-amber" : "pill-red";
+      const sessionPill = `<span class="pill ${pillCls}"><span class="session-dot ${dotCls}" style="width:7px;height:7px;box-shadow:none;"></span>${esc(statusText)}</span>`;
+      const cardCls = disabled ? "supplier-card is-disabled-card" : "supplier-card";
+      const loginHref = s.login_url || s.base_url;
+      const accountLink = loginHref
+        ? `<a class="btn btn-sm" href="${esc(loginHref)}" target="_blank" rel="noopener">Créer / Connexion ↗</a>`
+        : "";
+
+      const csvPill =
+        s.catalog_count > 0
+          ? `<span class="pill pill-accent">CSV (${s.catalog_count} réf.)</span>`
+          : "";
+
+      const latencyPill =
+        s.last_latency_ms != null
+          ? `<span class="pill pill-neutral mono">${s.last_latency_ms} ms</span>`
+          : "";
+
+      const diagLine = s.last_message
+        ? `<div style="font-size:11.5px; color:${active ? "var(--green)" : "var(--red)"}; font-weight:600;">${esc(s.last_message)}${s.last_checked_at ? ` · ${esc(relativeTimeFr(s.last_checked_at))}` : ""}</div>`
+        : "";
+
+      return `
+        <div class="${cardCls}" style="border-color:${borderCol};">
+          <div class="supplier-card-top">
+            <div style="display:flex; align-items:center; gap:9px;">
+              <span class="session-dot ${dotCls}"></span>
+              <div>
+                <h3 class="supplier-card-title">${esc(s.name)}</h3>
+                <a class="supplier-card-url" href="${esc(s.base_url)}" target="_blank" rel="noopener">${esc(s.base_url)}</a>
+              </div>
+            </div>
+            <label class="switch" title="Activer / désactiver ce fournisseur">
+              <input type="checkbox" ${s.enabled ? "checked" : ""} data-toggle-sup="${esc(s.id)}" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+            ${sessionPill}
+            ${csvPill}
+            <span class="pill pill-neutral">${esc(s.platform.toUpperCase())}</span>
+            <span class="pill pill-neutral">${esc(s.price_tax_type)}</span>
+            ${latencyPill}
+          </div>
+          ${diagLine}
+          <p class="supplier-card-notes">${esc(s.notes || s.search_url)}</p>
+          <div class="supplier-card-actions">
+            <button type="button" class="btn btn-sm ${active || disabled ? "" : "btn-primary"}" data-connect-sup="${esc(s.id)}">
+              ${active ? "Gérer / Reconnecter" : "Se connecter"}
+            </button>
+            ${accountLink}
+            <button type="button" class="btn btn-sm" data-check-sup="${esc(s.id)}">Tester</button>
+            <button type="button" class="btn btn-sm btn-danger" data-delete-sup="${esc(s.id)}">Supprimer</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  $$("[data-toggle-sup]").forEach((cb) => {
+    cb.addEventListener("change", async () => {
+      try {
+        await api(`/api/suppliers/${cb.dataset.toggleSup}`, {
+          method: "PATCH",
+          body: JSON.stringify({ enabled: cb.checked }),
+        });
+        toast(cb.checked ? "Fournisseur activé" : "Fournisseur désactivé", "ok");
+        loadSuppliers();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  });
+
+  $$("[data-connect-sup]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sup = state.suppliers.find((s) => s.id === btn.dataset.connectSup);
+      if (sup) openSessionModal(sup);
+    });
+  });
+
+  $$("[data-check-sup]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.checkSup;
+      btn.disabled = true;
+      btn.textContent = "Test…";
+      try {
+        const res = await api(`/api/suppliers/${id}/check-session`, { method: "POST" });
+        toast(`${res.supplier_name} : ${res.message}`, res.active ? "ok" : "err");
+        await loadSuppliers();
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Tester";
+      }
+    });
+  });
+
+  $$("[data-delete-sup]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!confirm("Supprimer ce fournisseur de la liste ?")) return;
+      try {
+        await api(`/api/suppliers/${btn.dataset.deleteSup}`, { method: "DELETE" });
+        toast("Fournisseur supprimé", "ok");
+        loadSuppliers();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  });
+}
+
+function updateModalStatusBadge(sup) {
+  const pill = $("#modalSessionStatusPill");
+  if (!pill) return;
+  const active = isSupplierActive(sup);
+  const unverified = isSupplierUnverified(sup);
+  if (active) {
+    pill.className = "pill pill-green";
+    pill.innerHTML = `<span class="session-dot green" style="width:7px;height:7px;box-shadow:none;"></span>${esc(formatSessionStatusLabel(sup))}`;
+  } else if (unverified) {
+    pill.className = "pill pill-amber";
+    pill.innerHTML = `<span class="session-dot amber" style="width:7px;height:7px;box-shadow:none;"></span>À vérifier`;
+  } else if (sup.session_state === "expired") {
+    pill.className = "pill pill-red";
+    pill.innerHTML = `<span class="session-dot red" style="width:7px;height:7px;box-shadow:none;"></span>${esc(formatSessionStatusLabel(sup))}`;
+  } else {
+    pill.className = "pill pill-red";
+    pill.innerHTML = `<span class="session-dot red" style="width:7px;height:7px;box-shadow:none;"></span>Non connecté`;
+  }
+}
+
+function openSessionModal(sup) {
+  state.modalSupplier = sup;
+  $("#sessionModalTitle").textContent = `Connexion B2B — ${sup.name}`;
+  updateModalStatusBadge(sup);
+  $("#openSupplierLoginLink").href = sup.login_url || sup.base_url;
+  $("#disconnectSessionBtn").style.display = sup.has_session ? "inline-flex" : "none";
+  $("#cookieHeaderInput").value = "";
+  $("#csvTextInput").value = "";
+  $("#loginPasswordInput").value = "";
+  const msgEl = $("#credentialsLoginMsg");
+  if (msgEl) {
+    msgEl.style.display = "none";
+    msgEl.textContent = "";
+  }
+  switchModalPane("login");
+  $("#sessionModalBackdrop").classList.add("open");
+}
+
+function switchModalPane(pane) {
+  $("#modalPaneLogin").style.display = pane === "login" ? "flex" : "none";
+  $("#modalPaneCookie").style.display = pane === "cookie" ? "block" : "none";
+  $("#modalPaneCsv").style.display = pane === "csv" ? "block" : "none";
+  $$("[data-modal-pane]").forEach((b) => {
+    b.classList.toggle("btn-primary", b.dataset.modalPane === pane);
+  });
+}
+
+/* ── Pricing Rules & Simulator ──────────────────────────────────────────────── */
+
+async function loadSettings() {
+  try {
+    state.settings = await api("/api/settings");
+    $("#shopNameHeader").textContent = state.settings.shop_name || "STATION M";
+    $("#settingShopName").value = state.settings.shop_name || "STATION M";
+    $("#settingTva").value = state.settings.tva_rate || "20";
+    $("#settingCacheTtl").value = state.settings.cache_ttl_hours || "24";
+    $("#settingTimeout").value = state.settings.supplier_timeout_sec || "6";
+    if ($("#settingShippingHt")) $("#settingShippingHt").value = state.settings.shipping_fee_ht ?? "5.0";
+    if ($("#settingWarrantyPct")) $("#settingWarrantyPct").value = state.settings.warranty_reserve_pct ?? "5";
+    if ($("#settingBundleDiscount")) $("#settingBundleDiscount").value = state.settings.bundle_discount_eur ?? "15";
+
+    const cfgBundle = parseFloat(state.settings.bundle_discount_eur);
+    if (!Number.isNaN(cfgBundle) && cfgBundle >= 0 && !localStorage.getItem(CART_STORAGE_KEY)) {
+      state.cartBundleDiscount = cfgBundle;
+    }
+
+    const modeVal = state.settings.demo_mode === "demo" || state.settings.demo_mode === "on" ? "demo" : "off";
+    $("#modeSelect").value = modeVal;
+    state.usbAutoSearch = state.settings.usb_auto_search === "on";
+    renderUsbBanner();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+async function loadPricingRules() {
+  try {
+    state.rules = await api("/api/pricing/rules");
+    renderPricingRules();
+    runSimulator();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+const ROUNDING_LABELS = {
+  nearest_5: "5 € proche",
+  ceil_5: "5 € sup.",
+  end_9: "Finition 9 €",
+  none: "Exact",
+};
+
+function renderPricingRules() {
+  $("#rulesTableBody").innerHTML = state.rules
+    .map(
+      (r) => `
+      <tr>
+        <td><strong>${esc(r.label)}</strong></td>
+        <td><span class="pill pill-neutral">${esc(r.part_category)}</span></td>
+        <td><span class="pill pill-accent">${esc(r.quality_tier)}</span></td>
+        <td class="mono">${fmtEur(r.min_ht)} – ${r.max_ht >= 9000 ? "∞" : fmtEur(r.max_ht)}</td>
+        <td>${r.apply_tva ? "Oui" : "Non"}</td>
+        <td class="mono">×${Number(r.multiplier).toFixed(2)}</td>
+        <td class="mono">+${fmtEur(r.fixed_labor)}</td>
+        <td>${ROUNDING_LABELS[r.rounding_mode] || r.rounding_mode}</td>
+        <td style="white-space:nowrap; text-align:right;">
+          <button type="button" class="btn btn-sm" data-edit-rule="${r.id}">Modifier</button>
+          <button type="button" class="btn btn-sm btn-danger" data-del-rule="${r.id}">×</button>
+        </td>
+      </tr>
+    `
+    )
+    .join("");
+
+  $$("[data-edit-rule]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rule = state.rules.find((x) => x.id === Number(btn.dataset.editRule));
+      if (rule) openRuleModal(rule);
+    });
+  });
+
+  $$("[data-del-rule]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!confirm("Supprimer cette règle de tarification ?")) return;
+      try {
+        await api(`/api/pricing/rules/${btn.dataset.delRule}`, { method: "DELETE" });
+        toast("Règle supprimée", "ok");
+        loadPricingRules();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  });
+}
+
+function openRuleModal(rule = null) {
+  $("#ruleModalTitle").textContent = rule ? "Modifier la règle" : "Nouvelle règle de tarification";
+  $("#ruleIdInput").value = rule ? rule.id : "";
+  $("#ruleLabelInput").value = rule ? rule.label : "";
+  $("#ruleCatInput").value = rule ? rule.part_category : "ecran";
+  $("#ruleQualityInput").value = rule ? rule.quality_tier : "all";
+  $("#ruleMinHtInput").value = rule ? rule.min_ht : 0;
+  $("#ruleMaxHtInput").value = rule ? rule.max_ht : 9999;
+  $("#ruleMultiplierInput").value = rule ? rule.multiplier : 1.0;
+  $("#ruleLaborInput").value = rule ? rule.fixed_labor : 30;
+  $("#ruleMinMarginInput").value = rule ? rule.min_margin_eur : 20;
+  $("#ruleRoundingInput").value = rule ? rule.rounding_mode : "nearest_5";
+  $("#ruleApplyTvaInput").value = rule ? (rule.apply_tva ? "1" : "0") : "1";
+  $("#ruleModalBackdrop").classList.add("open");
+}
+
+async function runSimulator() {
+  const ht = parseFloat($("#simPriceHt").value);
+  if (!ht || ht <= 0) return;
+  try {
+    const res = await api("/api/pricing/simulate", {
+      method: "POST",
+      body: JSON.stringify({
+        supplier_ht: ht,
+        part_category: $("#simPartCat").value,
+        quality_tier: $("#simQuality").value,
+      }),
+    });
+    const netVal = res.net_margin_ttc !== undefined ? res.net_margin_ttc : res.margin_ttc;
+    const netColor = netVal < 15 ? "color:var(--amber);" : "color:var(--green);";
+    $("#simOutput").innerHTML = `
+      <div class="metric-cell">
+        <span class="metric-k">Fournisseur HT</span>
+        <span class="metric-v mono">${fmtEurExact(res.supplier_ht)}</span>
+      </div>
+      <div class="metric-cell">
+        <span class="metric-k">Achat TTC (${res.tva_rate}%)</span>
+        <span class="metric-v mono">${fmtEurExact(res.cost_ttc)}</span>
+      </div>
+      <div class="metric-cell" style="border-color:#9dc6e2; background:var(--accent-soft);">
+        <span class="metric-k" style="color:var(--accent);">Prix Client TTC</span>
+        <span class="metric-v mono" style="color:var(--accent); font-size:19px;">${fmtEur(res.client_price_ttc)}</span>
+      </div>
+      <div class="metric-cell">
+        <span class="metric-k">Marge brute</span>
+        <span class="metric-v mono margin">+${fmtEurExact(res.margin_ttc)}</span>
+      </div>
+      <div class="metric-cell" style="border-color:#86efac; background:#f0fdf4;">
+        <span class="metric-k">Marge nette réelle</span>
+        <span class="metric-v mono" style="${netColor}">${netVal >= 0 ? "+" : ""}${fmtEurExact(netVal)} (${Number(res.net_margin_pct || 0).toFixed(0)} %)</span>
+      </div>
+      <div class="metric-cell" style="grid-column: 1 / -1;">
+        <span class="metric-k">Règle appliquée · Déductions réelles</span>
+        <span class="metric-v" style="font-size:12.5px;">${esc(res.rule_label)} · Port −${fmtEurExact(res.shipping_ttc || 0)} · SAV (${res.warranty_reserve_pct || 0}%) −${fmtEurExact(res.warranty_reserve_eur || 0)}</span>
+      </div>
+    `;
+  } catch (err) {
+    $("#simOutput").innerHTML = `<span style="color:var(--red);">${esc(err.message)}</span>`;
+  }
+}
+
+/* ── History & Cache ────────────────────────────────────────────────────────── */
+
+const HISTORY_PART_LABELS = {
+  ecran: "Écran",
+  batterie: "Batterie",
+  connecteur: "Connecteur de charge",
+  vitre_arriere: "Vitre arrière",
+  camera: "Module caméras",
+  autre: "Autre pièce",
+};
+
+async function loadHistoryAndCache() {
+  const statsEl = $("#cacheStatsRow");
+  const historyBodyEl = $("#historyTableBody");
+  if (historyBodyEl && !historyBodyEl.children.length) {
+    historyBodyEl.innerHTML = `
+      <tr><td colspan="6" style="text-align:center; color:var(--ink-400); padding:24px;">Chargement de l'historique…</td></tr>
+    `;
+  }
+
+  const [statsRes, historyRes] = await Promise.allSettled([
+    api("/api/cache/stats", { timeoutMs: 8000 }),
+    api("/api/history?limit=30", { timeoutMs: 8000 }),
+  ]);
+
+  if (statsEl) {
+    if (statsRes.status === "fulfilled" && statsRes.value) {
+      const stats = statsRes.value;
+      statsEl.innerHTML = `
+        <div class="metric-cell">
+          <span class="metric-k">Offres en cache</span>
+          <span class="metric-v mono">${stats.total_cached_offers ?? 0}</span>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-k">Modèles mémorisés</span>
+          <span class="metric-v mono">${stats.distinct_queries ?? 0}</span>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-k">Courbes indexées</span>
+          <span class="metric-v mono">${stats.price_history_points || 0} pts (${stats.price_history_parts || 0} pièces)</span>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-k">Références CSV</span>
+          <span class="metric-v mono">${stats.catalog_items_total ?? 0}</span>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-k">Dernière MÀJ cache</span>
+          <span class="metric-v">${relativeTimeFr(stats.last_cached_at)}</span>
+        </div>
+      `;
+    } else {
+      const msg = statsRes.reason?.message || "Impossible de charger les statistiques du cache.";
+      statsEl.innerHTML = `
+        <div class="metric-cell" style="grid-column: 1 / -1; color: var(--red);">
+          <span class="metric-k">Statistiques indisponibles</span>
+          <span class="metric-v" style="color: var(--red); font-size:13px;">${esc(msg)}</span>
+        </div>
+      `;
+    }
+  }
+
+  if (!historyBodyEl) return;
+
+  if (historyRes.status === "rejected") {
+    const errMsg = historyRes.reason?.message || "Impossible de charger l'historique des recherches.";
+    toast(errMsg, "err");
+    historyBodyEl.innerHTML = `
+      <tr>
+        <td colspan="6" style="text-align:center; color:var(--red); padding:24px;">
+          <div style="margin-bottom:10px;">Erreur lors du chargement de l'historique : ${esc(errMsg)}</div>
+          <button type="button" class="btn btn-sm btn-primary" id="retryHistoryBtn">Réessayer</button>
+        </td>
+      </tr>
+    `;
+    $("#retryHistoryBtn")?.addEventListener("click", () => loadHistoryAndCache());
+    return;
+  }
+
+  const history = Array.isArray(historyRes.value) ? historyRes.value : [];
+  if (!history.length) {
+    historyBodyEl.innerHTML = `
+      <tr><td colspan="6" style="text-align:center; color:var(--ink-400); padding:24px;">Aucune recherche enregistrée pour le moment.</td></tr>
+    `;
+    return;
+  }
+
+  historyBodyEl.innerHTML = history
+    .map(
+      (h) => `
+      <tr>
+        <td><strong>${esc(h.raw_query)}</strong></td>
+        <td><span class="pill pill-neutral">${esc(HISTORY_PART_LABELS[h.part_category] || h.part_category)}</span></td>
+        <td class="mono">${h.offers_count}</td>
+        <td class="mono"><strong>${fmtEur(h.best_client_price)}</strong></td>
+        <td style="color:var(--ink-400);">${relativeTimeFr(h.searched_at)}</td>
+        <td style="text-align:right;">
+          <button type="button" class="btn btn-sm btn-primary" data-rerun="${esc(h.raw_query)}">Relancer</button>
+        </td>
+      </tr>
+    `
+    )
+    .join("");
+
+  $$("[data-rerun]").forEach((btn) => {
+    btn.addEventListener("click", () => startSearch(btn.dataset.rerun));
+  });
+}
+
+/* ── 3-Step Segmented Input & 0 ms Model Autocomplete ───────────────────────── */
+
+const segState = {
+  part: "écran",
+  brand: "",
+  acItems: [],
+  acIndex: -1,
+};
+
+function normMatch(s) {
+  return String(s || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function getSelectedPartText() {
+  if (segState.part === "autre") {
+    return ($("#customPartInput").value || "").trim();
+  }
+  return segState.part;
+}
+
+function setSelectedPart(partVal) {
+  const known = ["écran", "vitre arrière", "batterie", "module caméras", "connecteur de charge", "autre"];
+  const target = known.includes(partVal) ? partVal : "autre";
+  segState.part = target;
+  $$("#partRadios input[type='radio']").forEach((r) => {
+    const isMatch = r.value === target;
+    r.checked = isMatch;
+    r.closest(".part-radio-label")?.classList.toggle("checked", isMatch);
+  });
+  const wrap = $("#customPartWrap");
+  if (target === "autre") {
+    wrap.classList.add("visible");
+    if (!known.includes(partVal) && partVal) {
+      $("#customPartInput").value = partVal;
+    }
+  } else {
+    wrap.classList.remove("visible");
+  }
+}
+
+function setSelectedBrand(brandVal) {
+  segState.brand = brandVal || "";
+  $$("#brandPills .brand-pill").forEach((b) => {
+    b.classList.toggle("active", (b.dataset.brand || "") === segState.brand);
+  });
+  updateActiveBrandBadge();
+}
+
+function buildSegmentedQuery() {
+  const partTxt = getSelectedPartText();
+  const modelTxt = ($("#searchInput").value || "").trim();
+  if (!modelTxt) return "";
+  // If user typed full phrase including a part word anyway, don't duplicate it
+  const lowModel = normMatch(modelTxt);
+  const alreadyHasPart = /^(ecran|batterie|vitre arriere|module camera|connecteur|camera)\b/.test(lowModel);
+  if (alreadyHasPart) return modelTxt;
+
+  const brandNeeded =
+    segState.brand &&
+    !lowModel.includes(normMatch(segState.brand)) &&
+    !(segState.brand === "Apple" && lowModel.startsWith("iphone")) &&
+    !(segState.brand === "Apple" && lowModel.startsWith("ipad")) &&
+    !(segState.brand === "Google" && lowModel.startsWith("pixel")) &&
+    !(segState.brand === "Xiaomi" && /^(redmi|poco|mi)\b/.test(lowModel));
+
+  const fullModel = brandNeeded ? `${segState.brand} ${modelTxt}` : modelTxt;
+  return partTxt ? `${partTxt} ${fullModel}` : fullModel;
+}
+
+function submitSegmentedSearch() {
+  closeAutocomplete();
+  if (segState.part === "autre" && !getSelectedPartText()) {
+    toast("Précisez le nom de la pièce dans le champ « Autre »", "err");
+    $("#customPartInput").focus();
+    return;
+  }
+  const q = buildSegmentedQuery();
+  if (q.length < 2) {
+    toast("Choisissez ou saisissez un modèle de téléphone (ex. iPhone 14 Plus)", "err");
+    $("#searchInput").focus();
+    return;
+  }
+  startSearch(q);
+}
+
+function filterCatalogModels(rawInput) {
+  const catalog = window.STATION_M_MODELS || [];
+  const normQ = normMatch(rawInput);
+  const tokens = normQ ? normQ.split(" ").filter(Boolean) : [];
+
+  const scored = [];
+  for (const item of catalog) {
+    if (segState.brand && item.brand !== segState.brand) continue;
+    if (!tokens.length) {
+      scored.push({ item, score: 1 });
+      continue;
+    }
+    const hay = normMatch(`${item.brand} ${item.model} ${(item.aliases || []).join(" ")}`);
+    const allMatch = tokens.every((t) => hay.includes(t));
+    if (!allMatch) continue;
+    const modelNorm = normMatch(item.model);
+    let score = 10;
+    if (modelNorm === normQ) score = 100;
+    else if (modelNorm.startsWith(normQ)) score = 80;
+    else if (modelNorm.includes(normQ)) score = 60;
+    scored.push({ item, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, 10).map((s) => s.item);
+}
+
+function closeAutocomplete() {
+  const list = $("#modelAutocomplete");
+  if (!list) return;
+  list.classList.remove("open");
+  segState.acItems = [];
+  segState.acIndex = -1;
+}
+
+let _hwResolveTimer = null;
+
+function renderAutocomplete(openIfEmpty = false) {
+  const list = $("#modelAutocomplete");
+  if (!list) return;
+  const val = $("#searchInput").value;
+  if (!val.trim() && !openIfEmpty && !segState.brand) {
+    closeAutocomplete();
+    return;
+  }
+
+  const matches = filterCatalogModels(val);
+  segState.acItems = matches;
+  segState.acIndex = matches.length ? 0 : -1;
+
+  if (!matches.length) {
+    const trimmedVal = val.trim();
+    list.innerHTML = `<div class="ac-empty">Appuyez sur <strong>Entrée</strong> pour rechercher « ${esc(trimmedVal)} » directement</div>`;
+    list.classList.add("open");
+    if (trimmedVal.length >= 4) {
+      clearTimeout(_hwResolveTimer);
+      _hwResolveTimer = setTimeout(async () => {
+        try {
+          const res = await api(`/api/resolve-model?q=${encodeURIComponent(trimmedVal)}`);
+          if (!res || !res.resolved || $("#searchInput").value.trim() !== trimmedVal) return;
+          const resolvedItem = {
+            brand: res.brand,
+            model: res.full_name || res.model,
+            aliases: [res.matched_code],
+          };
+          segState.acItems = [resolvedItem];
+          segState.acIndex = 0;
+          list.innerHTML = `
+            <div class="ac-item active" role="option" data-ac-idx="0">
+              <div class="ac-item-left">
+                <span class="ac-brand">${esc(resolvedItem.brand)}</span>
+                <span class="ac-model">${esc(resolvedItem.model)}</span>
+              </div>
+              <span class="ac-alias mono">Code ${esc(res.matched_code)}</span>
+            </div>
+          `;
+          list.querySelector(".ac-item")?.addEventListener("mousedown", (e) => {
+            e.preventDefault();
+            pickAutocompleteItem(0);
+          });
+        } catch {
+          // ignore offline/transient lookup errors
+        }
+      }, 150);
+    }
+    return;
+  }
+
+  list.innerHTML = matches
+    .map(
+      (item, idx) => `
+      <div class="ac-item ${idx === 0 ? "active" : ""}" role="option" data-ac-idx="${idx}">
+        <div class="ac-item-left">
+          <span class="ac-brand">${esc(item.brand)}</span>
+          <span class="ac-model">${esc(item.model)}</span>
+        </div>
+        <span class="ac-alias">${esc((item.aliases || []).slice(0, 2).join(" · "))}</span>
+      </div>
+    `
+    )
+    .join("");
+  list.classList.add("open");
+
+  list.querySelectorAll(".ac-item").forEach((el) => {
+    el.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      pickAutocompleteItem(Number(el.dataset.acIdx));
+    });
+  });
+}
+
+function updateAutocompleteHighlight() {
+  const list = $("#modelAutocomplete");
+  if (!list) return;
+  list.querySelectorAll(".ac-item").forEach((el, idx) => {
+    const active = idx === segState.acIndex;
+    el.classList.toggle("active", active);
+    if (active) el.scrollIntoView({ block: "nearest" });
+  });
+}
+
+function pickAutocompleteItem(idx) {
+  const item = segState.acItems[idx];
+  if (!item) return;
+  setSelectedBrand(item.brand);
+  $("#searchInput").value = item.model;
+  updateClearButton();
+  closeAutocomplete();
+  submitSegmentedSearch();
+}
+
+function updateClearButton() {
+  $("#clearSearchBtn").classList.toggle("visible", $("#searchInput").value.length > 0);
+}
+
+function wireEvents() {
+  $$(".nav-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  $("#brandHomeLink").addEventListener("click", (e) => {
+    e.preventDefault();
+    switchTab("search");
+  });
+
+  $("#clientModeBtn").addEventListener("click", () => toggleClientMode());
+  $("#exitClientModeBtn").addEventListener("click", () => toggleClientMode(false));
+
+  $("#goConnectSuppliersBtn").addEventListener("click", () => switchTab("suppliers"));
+
+  $("#modeSelect").addEventListener("change", async () => {
+    try {
+      await api("/api/settings", {
+        method: "PATCH",
+        body: JSON.stringify({ demo_mode: $("#modeSelect").value }),
+      });
+      if (state.currentQuery) startSearch(state.currentQuery, { forceRefresh: true });
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  // Step 1: Part radio buttons
+  $$("#partRadios input[type='radio']").forEach((radio) => {
+    radio.addEventListener("change", () => {
+      setSelectedPart(radio.value);
+      if (radio.value === "autre") {
+        $("#customPartInput").focus();
+      } else if ($("#searchInput").value.trim().length >= 2) {
+        // Counter speed trick: switching part on an already-selected model re-quotes immediately!
+        submitSegmentedSearch();
+      } else {
+        $("#searchInput").focus();
+      }
+    });
+  });
+
+  // Step 2: Brand pills
+  $$("#brandPills .brand-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setSelectedBrand(btn.dataset.brand || "");
+      $("#searchInput").focus();
+      renderAutocomplete(true);
+    });
+  });
+
+  // Step 3: Model autocomplete & keyboard navigation
+  $("#searchForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    submitSegmentedSearch();
+  });
+
+  $("#searchInput").addEventListener("input", () => {
+    updateClearButton();
+    renderAutocomplete(false);
+  });
+
+  $("#searchInput").addEventListener("focus", () => {
+    if ($("#searchInput").value.trim() || segState.brand) {
+      renderAutocomplete(true);
+    }
+  });
+
+  $("#searchInput").addEventListener("keydown", (e) => {
+    const list = $("#modelAutocomplete");
+    const isOpen = list && list.classList.contains("open") && segState.acItems.length > 0;
+    if (!isOpen) return;
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      segState.acIndex = (segState.acIndex + 1) % segState.acItems.length;
+      updateAutocompleteHighlight();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      segState.acIndex = (segState.acIndex - 1 + segState.acItems.length) % segState.acItems.length;
+      updateAutocompleteHighlight();
+    } else if (e.key === "Enter" && segState.acIndex >= 0) {
+      e.preventDefault();
+      pickAutocompleteItem(segState.acIndex);
+    } else if (e.key === "Escape") {
+      closeAutocomplete();
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".autocomplete-wrap") && !e.target.closest("#brandPills")) {
+      closeAutocomplete();
+    }
+    if (
+      state.sessionsDrawerOpen &&
+      !e.target.closest("#sessionsStatusBar") &&
+      !e.target.closest("#sessionsToggleBtn")
+    ) {
+      setSessionsDrawerOpen(false);
+    }
+  });
+
+  $("#toggleFiltersBtn")?.addEventListener("click", () => {
+    setFiltersOpen(!state.filtersOpen);
+  });
+
+  $("#closeFiltersDrawerBtn")?.addEventListener("click", () => {
+    setFiltersOpen(false);
+  });
+
+  $("#sessionsToggleBtn")?.addEventListener("click", () => {
+    setSessionsDrawerOpen(!state.sessionsDrawerOpen);
+  });
+
+  $("#closeSessionsDrawerBtn")?.addEventListener("click", () => {
+    setSessionsDrawerOpen(false);
+  });
+
+  $("#clearSearchBtn").addEventListener("click", () => {
+    $("#searchInput").value = "";
+    updateClearButton();
+    $("#searchInput").focus();
+    renderAutocomplete(Boolean(segState.brand));
+  });
+
+  $("#forceRefreshBtn").addEventListener("click", () => {
+    if (state.currentQuery) startSearch(state.currentQuery, { forceRefresh: true });
+  });
+
+  $("#copyQuoteBtn").addEventListener("click", copyCustomerQuote);
+
+  $("#checkAllSessionsBtn")?.addEventListener("click", checkAllSessions);
+  $("#checkAllSessionsBtn2")?.addEventListener("click", checkAllSessions);
+
+  // Session modal
+  $("#closeSessionModalBtn").addEventListener("click", () =>
+    $("#sessionModalBackdrop").classList.remove("open")
+  );
+  $$("[data-modal-pane]").forEach((btn) => {
+    btn.addEventListener("click", () => switchModalPane(btn.dataset.modalPane));
+  });
+
+  $("#testSingleSessionBtn")?.addEventListener("click", async () => {
+    if (!state.modalSupplier) return;
+    const btn = $("#testSingleSessionBtn");
+    btn.disabled = true;
+    btn.textContent = "Test…";
+    try {
+      const res = await api(`/api/suppliers/${state.modalSupplier.id}/check-session`, { method: "POST" });
+      toast(`${res.supplier_name} : ${res.message}`, res.active ? "ok" : "err");
+      await loadSuppliers();
+      const fresh = state.suppliers.find((x) => x.id === state.modalSupplier.id);
+      if (fresh) {
+        state.modalSupplier = fresh;
+        updateModalStatusBadge(fresh);
+      }
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Tester la session";
+    }
+  });
+
+  $("#credentialsLoginForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.modalSupplier) return;
+    const email = $("#loginEmailInput").value.trim();
+    const password = $("#loginPasswordInput").value;
+    const btn = $("#credentialsSubmitBtn");
+    const msgEl = $("#credentialsLoginMsg");
+    btn.disabled = true;
+    btn.textContent = "Connexion…";
+    msgEl.style.display = "none";
+
+    try {
+      const res = await api(`/api/suppliers/${state.modalSupplier.id}/login-credentials`, {
+        method: "POST",
+        body: JSON.stringify({ email, password }),
+      });
+      // Immediately clear password from input DOM
+      $("#loginPasswordInput").value = "";
+      if (res.ok) {
+        toast(res.message || "Session connectée !", "ok");
+        await loadSuppliers();
+        $("#sessionModalBackdrop").classList.remove("open");
+      } else {
+        msgEl.style.display = "block";
+        msgEl.style.color = "var(--red)";
+        msgEl.textContent = res.message || "Connexion refusée.";
+        loadSuppliers();
+      }
+    } catch (err) {
+      $("#loginPasswordInput").value = "";
+      msgEl.style.display = "block";
+      msgEl.style.color = "var(--red)";
+      msgEl.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Se connecter";
+    }
+  });
+
+  $("#cookieSessionForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.modalSupplier) return;
+    const raw = $("#cookieHeaderInput").value.trim();
+    if (!raw) return toast("Collez votre Cookie ou JSON cookies", "err");
+    const payload = raw.startsWith("[") ? { cookies_json: raw } : { cookie_header: raw };
+    const supName = state.modalSupplier.name;
+    toast(`Vérification live de la session ${supName}…`, "");
+    try {
+      const res = await api(`/api/suppliers/${state.modalSupplier.id}/session`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (res.active) {
+        toast(`Session ${supName} vérifiée : ${res.message || "prix reçus"}`, "ok");
+        $("#sessionModalBackdrop").classList.remove("open");
+      } else {
+        toast(`Session ${supName} enregistrée mais NON fonctionnelle : ${res.message || "aucun prix renvoyé"}`, "err");
+      }
+      loadSuppliers();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  $("#disconnectSessionBtn").addEventListener("click", async () => {
+    if (!state.modalSupplier) return;
+    try {
+      await api(`/api/suppliers/${state.modalSupplier.id}/session`, { method: "DELETE" });
+      toast(`Session ${state.modalSupplier.name} supprimée`, "ok");
+      $("#sessionModalBackdrop").classList.remove("open");
+      loadSuppliers();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  $("#launchBrowserLoginBtn").addEventListener("click", async () => {
+    if (!state.modalSupplier) return;
+    toast("Ouverture de Chrome sur votre poste… connectez-vous puis fermez la fenêtre.", "");
+    try {
+      const res = await api(`/api/suppliers/${state.modalSupplier.id}/browser-login`, {
+        method: "POST",
+      });
+      toast(res.message || `Connexion réussie (${res.cookies_saved} cookies)`, "ok");
+      $("#sessionModalBackdrop").classList.remove("open");
+      loadSuppliers();
+    } catch (err) {
+      toast(err.message, "err");
+      loadSuppliers();
+    }
+  });
+
+  $("#csvFileInput").addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    $("#csvTextInput").value = await file.text();
+  });
+
+  $("#csvCatalogForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.modalSupplier) return;
+    try {
+      const res = await api(`/api/suppliers/${state.modalSupplier.id}/catalog-csv`, {
+        method: "POST",
+        body: JSON.stringify({ csv_text: $("#csvTextInput").value }),
+      });
+      toast(`${res.imported} références importées pour ${state.modalSupplier.name}`, "ok");
+      $("#sessionModalBackdrop").classList.remove("open");
+      loadSuppliers();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  // Add supplier modal
+  $("#openAddSupplierBtn").addEventListener("click", () =>
+    $("#addSupplierModalBackdrop").classList.add("open")
+  );
+  $("#closeAddSupplierModalBtn").addEventListener("click", () =>
+    $("#addSupplierModalBackdrop").classList.remove("open")
+  );
+  $("#addSupplierForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/suppliers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: $("#supNameInput").value.trim(),
+          platform: $("#supPlatformInput").value,
+          base_url: $("#supBaseUrlInput").value.trim(),
+          search_url: $("#supSearchUrlInput").value.trim(),
+          login_url: $("#supLoginUrlInput").value.trim(),
+        }),
+      });
+      toast("Fournisseur ajouté", "ok");
+      $("#addSupplierForm").reset();
+      $("#addSupplierModalBackdrop").classList.remove("open");
+      loadSuppliers();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  // Pricing settings, simulator & rules modal
+  $("#settingsForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/settings", {
+        method: "PATCH",
+        body: JSON.stringify({
+          shop_name: $("#settingShopName").value.trim() || "STATION M",
+          tva_rate: $("#settingTva").value,
+          cache_ttl_hours: $("#settingCacheTtl").value,
+          supplier_timeout_sec: $("#settingTimeout").value,
+          shipping_fee_ht: $("#settingShippingHt")?.value ?? "5.0",
+          warranty_reserve_pct: $("#settingWarrantyPct")?.value ?? "5",
+          bundle_discount_eur: $("#settingBundleDiscount")?.value ?? "15",
+        }),
+      });
+      const newDisc = parseFloat($("#settingBundleDiscount")?.value);
+      if (!Number.isNaN(newDisc) && newDisc >= 0) {
+        state.cartBundleDiscount = newDisc;
+        saveCartToStorage();
+        renderRepairCart();
+      }
+      toast("Paramètres enregistrés", "ok");
+      await loadSettings();
+      runSimulator();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  // Multi-Part Repair Cart controls
+  $("#cartBundleToggle")?.addEventListener("change", (e) => {
+    state.cartBundleEnabled = Boolean(e.target.checked);
+    saveCartToStorage();
+    renderRepairCart();
+  });
+
+  $("#cartBundleAmount")?.addEventListener("input", (e) => {
+    const v = parseFloat(e.target.value);
+    state.cartBundleDiscount = Number.isNaN(v) || v < 0 ? 0 : v;
+    saveCartToStorage();
+    renderRepairCart();
+  });
+
+  $("#copyCartQuoteBtn")?.addEventListener("click", copyCartQuote);
+  $("#whatsappCartBtn")?.addEventListener("click", openCartWhatsApp);
+  $("#printCartBtn")?.addEventListener("click", printCartQuote);
+  $("#clearCartBtn")?.addEventListener("click", clearCart);
+  window.addEventListener("beforeprint", renderPrintQuoteSheet);
+
+  ["#simPriceHt", "#simPartCat", "#simQuality"].forEach((id) => {
+    $(id).addEventListener("input", runSimulator);
+    $(id).addEventListener("change", runSimulator);
+  });
+
+  $("#openAddRuleBtn").addEventListener("click", () => openRuleModal(null));
+  $("#closeRuleModalBtn").addEventListener("click", () =>
+    $("#ruleModalBackdrop").classList.remove("open")
+  );
+
+  $("#ruleForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const id = $("#ruleIdInput").value;
+    const payload = {
+      label: $("#ruleLabelInput").value.trim(),
+      part_category: $("#ruleCatInput").value,
+      quality_tier: $("#ruleQualityInput").value,
+      min_ht: parseFloat($("#ruleMinHtInput").value) || 0,
+      max_ht: parseFloat($("#ruleMaxHtInput").value) || 9999,
+      multiplier: parseFloat($("#ruleMultiplierInput").value) || 1.0,
+      fixed_labor: parseFloat($("#ruleLaborInput").value) || 0,
+      min_margin_eur: parseFloat($("#ruleMinMarginInput").value) || 0,
+      rounding_mode: $("#ruleRoundingInput").value,
+      apply_tva: $("#ruleApplyTvaInput").value === "1",
+    };
+    try {
+      if (id) {
+        await api(`/api/pricing/rules/${id}`, {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+      } else {
+        await api("/api/pricing/rules", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+      }
+      toast("Règle enregistrée", "ok");
+      $("#ruleModalBackdrop").classList.remove("open");
+      loadPricingRules();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  $("#resetRulesBtn").addEventListener("click", async () => {
+    if (!confirm("Réinitialiser toutes les règles aux valeurs calibrées par défaut ?")) return;
+    try {
+      await api("/api/pricing/rules/reset", { method: "POST" });
+      toast("Règles réinitialisées", "ok");
+      loadPricingRules();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  $("#refreshHistoryBtn")?.addEventListener("click", () => {
+    loadHistoryAndCache();
+  });
+
+  $("#clearCacheBtn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/cache", { method: "DELETE" });
+      toast(`Cache vidé (${res.removed} entrées supprimées)`, "ok");
+      loadHistoryAndCache();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  // Price history chart controls (1M / 3M / 1An & Médian HT ↔ Prix Client TTC)
+  $$("[data-history-range]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.historyRange = btn.dataset.historyRange || "3M";
+      if (state.currentQueryKey) {
+        loadPriceHistory(state.currentQueryKey);
+      }
+    });
+  });
+
+  $$("[data-history-metric]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.historyMetric = btn.dataset.historyMetric || "ht";
+      if (state.lastHistoryData) {
+        renderPriceHistoryChart(state.lastHistoryData);
+      }
+    });
+  });
+
+  // HD Device Visual controls (refresh, custom local upload, fullscreen Lightbox)
+  $("#refreshVisualBtn")?.addEventListener("click", () => {
+    const visualModel = state.visualModel || state.currentDeviceModel;
+    if (visualModel) {
+      loadDeviceVisual(visualModel, true);
+    }
+  });
+
+  $$("[data-upload-side]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.pendingUploadSide = btn.dataset.uploadSide || "front";
+      const input = $("#visualFileInput");
+      if (input) {
+        input.value = "";
+        input.click();
+      }
+    });
+  });
+
+  $("#visualFileInput")?.addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) handleVisualFileSelected(file);
+  });
+
+  $("#closeLightboxBtn")?.addEventListener("click", () => {
+    $("#photoLightboxBackdrop")?.classList.remove("open");
+  });
+
+  $("#photoLightboxBackdrop")?.addEventListener("click", (e) => {
+    if (e.target === $("#photoLightboxBackdrop")) {
+      $("#photoLightboxBackdrop").classList.remove("open");
+    }
+  });
+
+  $$("[data-lb-side]").forEach((btn) => {
+    btn.addEventListener("click", () => openPhotoLightbox(btn.dataset.lbSide));
+  });
+
+  $("#toggleSupplierPillsBtn")?.addEventListener("click", () => {
+    setSupplierPillsOpen(!state.supplierPillsOpen);
+  });
+
+  $("#toggleVisualAsideBtn")?.addEventListener("click", () => {
+    state.visualAsideHidden = !state.visualAsideHidden;
+    const ws = $("#resultsWorkspace");
+    if (ws) ws.classList.toggle("visual-hidden", state.visualAsideHidden);
+    const btn = $("#toggleVisualAsideBtn");
+    if (btn) {
+      btn.textContent = state.visualAsideHidden ? "Afficher photo" : "Masquer photo";
+      btn.setAttribute("aria-expanded", String(!state.visualAsideHidden));
+    }
+  });
+
+  $("#toggleCartDrawerBtn")?.addEventListener("click", () => {
+    setCartExpanded(!state.cartExpanded);
+  });
+
+  $("#usbDetectBtn")?.addEventListener("click", () => triggerManualUsbScan());
+  $("#refreshMultiPartBtn")?.addEventListener("click", () => {
+    if (state.multiPartModel) {
+      startMultiPartQuote(state.multiPartModel, segState.brand || state.selectedBrand || "", true);
+    }
+  });
+  $("#closeMultiPartBtn")?.addEventListener("click", () => {
+    closeMultiPartStream();
+    const sec = $("#multiPartSection");
+    if (sec) sec.style.display = "none";
+    state.multiPartModel = "";
+    if (!$("#resultsContainer")?.querySelector(".tier-card")) {
+      setHasSearchResults(false);
+    }
+  });
+
+  // Global counter keyboard shortcuts: "/" focuses search, "C" toggles client display mode, "Esc" closes modals & drawers
+  document.addEventListener("keydown", (e) => {
+    const tag = (e.target && e.target.tagName) || "";
+    const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+    if (e.key === "Escape") {
+      const openModals = $$(".modal-backdrop.open");
+      if (openModals.length > 0) {
+        openModals.forEach((m) => m.classList.remove("open"));
+        return;
+      }
+      if (state.cartExpanded) {
+        setCartExpanded(false);
+        return;
+      }
+      if (state.filtersOpen) {
+        setFiltersOpen(false);
+        return;
+      }
+      if (state.sessionsDrawerOpen) {
+        setSessionsDrawerOpen(false);
+        return;
+      }
+      if (document.body.classList.contains("client-mode")) toggleClientMode(false);
+      return;
+    }
+
+    if (inInput) return;
+
+    if (e.key === "/") {
+      e.preventDefault();
+      switchTab("search");
+      $("#searchInput").focus();
+      $("#searchInput").select();
+    } else if (e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      toggleClientMode();
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      releaseUsbLeader();
+    } else {
+      connectUsbStream();
+    }
+  });
+  window.addEventListener("pagehide", () => {
+    releaseUsbLeader();
+    closeActiveStream();
+    closeMultiPartStream();
+  });
+  window.addEventListener("beforeunload", () => {
+    releaseUsbLeader();
+    closeActiveStream();
+    closeMultiPartStream();
+  });
+}
+
+/* ── USB Auto-Detection Controller (SSE + Option A Banner + Multi-Part Quote) ── */
+
+const USB_METHOD_LABELS = {
+  apple_usbmuxd: "USB Apple (sans Trust)",
+  apple_recovery: "Apple Récupération (CPID)",
+  samsung_at_modem: "Modem USB Samsung",
+  windows_wpd_mtp: "USB Windows (MTP)",
+  android_fastboot: "Android Fastboot",
+  usb_vid_only: "USB détecté (verrouillé)",
+};
+
+function _brandPillValue(rawBrand) {
+  const b = (rawBrand || "").toLowerCase();
+  if (b.includes("apple") || b.includes("iphone")) return "Apple";
+  if (b.includes("samsung")) return "Samsung";
+  if (b.includes("xiaomi") || b.includes("redmi") || b.includes("poco")) return "Xiaomi";
+  if (b.includes("google") || b.includes("pixel")) return "Google";
+  if (b.includes("honor") || b.includes("huawei")) return "Honor";
+  if (b.includes("oppo")) return "Oppo";
+  if (b.includes("motorola") || b.includes("moto")) return "Motorola";
+  if (b.includes("oneplus")) return "OnePlus";
+  return "";
+}
+
+function updateUsbTopButton() {
+  const btn = $("#usbDetectBtn");
+  const txt = $("#usbStatusText");
+  if (!btn || !txt) return;
+
+  const devs = state.usbDevices || [];
+  const exactCount = devs.filter((d) => d.confidence === "exact").length;
+  btn.classList.remove("connected", "brand-only");
+
+  if (exactCount > 0) {
+    btn.classList.add("connected");
+    txt.textContent = exactCount === 1 ? `USB : ${devs[0].model}` : `${devs.length} tél. USB`;
+  } else if (devs.length > 0) {
+    btn.classList.add("brand-only");
+    txt.textContent = `USB : ${devs[0].brand} (verrouillé)`;
+  } else {
+    txt.textContent = "Détecter USB";
+  }
+
+  const diag = state.usbDiagnostics || {};
+  const muxInfo =
+    diag.apple_usbmuxd === "ok"
+      ? "Apple usbmuxd : actif"
+      : diag.apple_usbmuxd === "unavailable"
+      ? "Apple usbmuxd : absent (iTunes bureau requis pour iPhone)"
+      : "Scanner USB prêt";
+  btn.title = `Cliquer pour re-scanner les téléphones USB (${muxInfo})`;
+}
+
+function launchUsbPartQuote(device, partValue) {
+  if (!device || !device.model) return;
+  switchTab("search");
+  setSelectedBrand(_brandPillValue(device.brand));
+  setSelectedPart(partValue);
+  $("#searchInput").value = device.model;
+  updateClearButton();
+  submitSegmentedSearch();
+}
+
+function renderUsbBanner() {
+  updateUsbTopButton();
+  const banner = $("#usbDeviceBanner");
+  if (!banner) return;
+
+  const visible = (state.usbDevices || []).filter((d) => !state.usbDismissedKeys.has(d.device_key));
+  if (!visible.length) {
+    banner.style.display = "none";
+    banner.innerHTML = "";
+    return;
+  }
+
+  const active = visible.find((d) => d.device_key === state.usbSelectedKey) || visible[0];
+  state.usbSelectedKey = active.device_key;
+
+  const isExact = active.confidence === "exact";
+  banner.classList.toggle("brand-only", !isExact);
+  banner.style.display = "flex";
+
+  const methodLabel = USB_METHOD_LABELS[active.connection_method] || "USB";
+  const codePill = active.raw_code ? `<span class="usb-method-pill mono">${esc(active.raw_code)}</span>` : "";
+  const osPill = active.os_version ? `<span class="usb-method-pill">${esc(active.os_version)}</span>` : "";
+  const speedPill = active.probe_ms > 0 ? `<span class="usb-method-pill mono">${active.probe_ms} ms</span>` : "";
+
+  const tabsHtml =
+    visible.length > 1
+      ? `<div class="usb-device-tabs">${visible
+          .map(
+            (d) =>
+              `<button type="button" class="usb-device-tab ${d.device_key === active.device_key ? "active" : ""}" data-usb-select="${esc(d.device_key)}">${esc(d.model)}</button>`
+          )
+          .join("")}</div>`
+      : "";
+
+  const actionsHtml = isExact
+    ? `
+      <div class="usb-banner-actions">
+        <button type="button" class="usb-quick-part-btn primary" data-usb-part="écran">Écran</button>
+        <button type="button" class="usb-quick-part-btn" data-usb-part="batterie">Batterie</button>
+        <button type="button" class="usb-quick-part-btn" data-usb-part="connecteur de charge">Connecteur</button>
+        <button type="button" class="usb-quick-part-btn" data-usb-part="vitre arrière">Vitre arrière</button>
+        <button type="button" class="usb-quick-part-btn gold" id="usbMultiPartBtn">⚡ Tout chiffrer (4 pièces)</button>
+      </div>
+    `
+    : `
+      ${active.hint_fr ? `<div class="usb-hint-box">${esc(active.hint_fr)}</div>` : ""}
+      <div class="usb-banner-actions">
+        <button type="button" class="usb-quick-part-btn primary" id="usbFilterBrandBtn">Filtrer sur ${esc(active.brand)}</button>
+        <button type="button" class="usb-quick-part-btn" id="usbRescanInlineBtn">↻ Re-scanner après déverrouillage</button>
+      </div>
+    `;
+
+  banner.innerHTML = `
+    ${tabsHtml}
+    <div class="usb-banner-top">
+      <div class="usb-banner-id">
+        <span class="usb-banner-icon" aria-hidden="true">${isExact ? "📱" : "🔒"}</span>
+        <div>
+          <div class="usb-banner-title">${isExact ? `Détecté par USB : ${esc(active.model)}` : `Appareil ${esc(active.brand)} branché`}</div>
+          <div class="usb-banner-meta">
+            <span class="usb-method-pill">${esc(methodLabel)}</span>
+            ${codePill}
+            ${osPill}
+            ${speedPill}
+          </div>
+        </div>
+      </div>
+      <div class="usb-banner-right">
+        <label class="usb-auto-toggle" title="Si activé, lance automatiquement le devis Écran dès qu'un téléphone est branché">
+          <input type="checkbox" id="usbAutoSearchToggle" ${state.usbAutoSearch ? "checked" : ""} />
+          <span>Auto-lancer Écran</span>
+        </label>
+        <button type="button" class="btn btn-sm" id="usbRescanBtn" title="Forcer une nouvelle lecture USB">↻</button>
+        <button type="button" class="btn btn-sm" id="usbDismissBtn" title="Masquer ce bandeau">×</button>
+      </div>
+    </div>
+    ${actionsHtml}
+  `;
+
+  banner.querySelectorAll("[data-usb-select]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.usbSelectedKey = btn.dataset.usbSelect;
+      renderUsbBanner();
+    });
+  });
+
+  banner.querySelectorAll("[data-usb-part]").forEach((btn) => {
+    btn.addEventListener("click", () => launchUsbPartQuote(active, btn.dataset.usbPart));
+  });
+
+  banner.querySelector("#usbMultiPartBtn")?.addEventListener("click", () => {
+    startMultiPartQuote(active.model, active.brand);
+  });
+
+  banner.querySelector("#usbFilterBrandBtn")?.addEventListener("click", () => {
+    const bp = _brandPillValue(active.brand);
+    if (bp) setSelectedBrand(bp);
+    $("#searchInput").value = "";
+    $("#searchInput").focus();
+    renderAutocomplete(true);
+  });
+
+  banner.querySelector("#usbRescanBtn")?.addEventListener("click", () => triggerManualUsbScan());
+  banner.querySelector("#usbRescanInlineBtn")?.addEventListener("click", () => triggerManualUsbScan());
+  banner.querySelector("#usbDismissBtn")?.addEventListener("click", () => {
+    state.usbDismissedKeys.add(active.device_key);
+    renderUsbBanner();
+  });
+
+  banner.querySelector("#usbAutoSearchToggle")?.addEventListener("change", async (e) => {
+    state.usbAutoSearch = Boolean(e.target.checked);
+    try {
+      await api("/api/settings", {
+        method: "PATCH",
+        body: JSON.stringify({ usb_auto_search: state.usbAutoSearch ? "on" : "off" }),
+      });
+      toast(
+        state.usbAutoSearch
+          ? "Auto-lancement Écran activé au branchement USB"
+          : "Mode bandeau 1 clic (Option A) activé",
+        "ok"
+      );
+    } catch {
+      // keep local state even if PATCH fails
+    }
+  });
+}
+
+function handleUsbPayload(payload) {
+  if (!payload || !Array.isArray(payload.devices)) return;
+  const prevKeys = new Set((state.usbDevices || []).map((d) => d.device_key));
+  const currentKeys = new Set(payload.devices.map((d) => d.device_key));
+
+  for (const k of Array.from(state.usbDismissedKeys)) {
+    if (!currentKeys.has(k)) state.usbDismissedKeys.delete(k);
+  }
+  if (state.usbLastAutoLaunchedKey && !currentKeys.has(state.usbLastAutoLaunchedKey)) {
+    state.usbLastAutoLaunchedKey = null;
+  }
+
+  state.usbDevices = payload.devices;
+  state.usbDiagnostics = payload.diagnostics || {};
+  renderUsbBanner();
+
+  const newlyExact = payload.devices.find(
+    (d) =>
+      d.confidence === "exact" &&
+      (payload.change === "attached" || payload.change === "updated") &&
+      (!prevKeys.has(d.device_key) || d.device_key !== state.usbLastAutoLaunchedKey)
+  );
+  if (newlyExact && (payload.change === "attached" || payload.change === "updated")) {
+    if (state.usbAutoSearch && state.usbLastAutoLaunchedKey !== newlyExact.device_key) {
+      state.usbLastAutoLaunchedKey = newlyExact.device_key;
+      toast(`📱 ${newlyExact.model} détecté — lancement du devis…`, "ok");
+      launchUsbPartQuote(newlyExact, "écran");
+    } else if (!prevKeys.has(newlyExact.device_key)) {
+      toast(`📱 Téléphone détecté : ${newlyExact.model}`, "ok");
+    }
+  }
+}
+
+let usbChannel = null;
+let usbChannelWired = false;
+let usbReconnectTimer = null;
+let usbLeaderRelease = null;
+let usbLockQueued = false;
+let usbLockWanted = false;
+
+function ensureUsbChannel() {
+  if (!usbChannel && typeof BroadcastChannel !== "undefined") {
+    try {
+      usbChannel = new BroadcastChannel("station_m_usb_v1");
+    } catch {
+      usbChannel = null;
+    }
+  }
+  if (usbChannel && !usbChannelWired) {
+    usbChannelWired = true;
+    usbChannel.onmessage = (ev) => {
+      if (ev.data && ev.data.type === "usb_devices" && ev.data.payload) {
+        handleUsbPayload(ev.data.payload);
+      }
+    };
+  }
+  return usbChannel;
+}
+
+function broadcastUsbPayload(payload) {
+  const ch = ensureUsbChannel();
+  if (ch && payload) {
+    try {
+      ch.postMessage({ type: "usb_devices", payload });
+    } catch {
+      // ignore closed channel
+    }
+  }
+}
+
+function closeUsbEventSource() {
+  if (usbReconnectTimer) {
+    clearTimeout(usbReconnectTimer);
+    usbReconnectTimer = null;
+  }
+  if (state.usbEventSource) {
+    state.usbEventSource.close();
+    state.usbEventSource = null;
+  }
+}
+
+function releaseUsbLeader() {
+  usbLockWanted = false;
+  closeUsbEventSource();
+  if (usbLeaderRelease) {
+    const rel = usbLeaderRelease;
+    usbLeaderRelease = null;
+    rel();
+  }
+}
+
+async function fetchUsbSnapshotOnce() {
+  try {
+    const snap = await api("/api/usb/devices", { timeoutMs: 4000 });
+    if (snap) handleUsbPayload(snap);
+  } catch {
+    // non-fatal initial snapshot miss
+  }
+}
+
+function openDirectUsbEventSource({ asLeader = false } = {}) {
+  closeUsbEventSource();
+  if (document.hidden) return;
+  try {
+    const es = new EventSource("/api/usb/stream");
+    state.usbEventSource = es;
+    es.addEventListener("usb_devices", (ev) => {
+      try {
+        const parsed = JSON.parse(ev.data);
+        handleUsbPayload(parsed);
+        broadcastUsbPayload(parsed);
+      } catch {
+        // ignore malformed chunk
+      }
+    });
+    es.onerror = () => {
+      es.close();
+      if (state.usbEventSource === es) state.usbEventSource = null;
+      if (!document.hidden && (!asLeader || usbLeaderRelease)) {
+        usbReconnectTimer = setTimeout(() => {
+          usbReconnectTimer = null;
+          if (!document.hidden && (!asLeader || usbLeaderRelease)) {
+            openDirectUsbEventSource({ asLeader });
+          }
+        }, 4500);
+      }
+    };
+  } catch {
+    // EventSource unavailable
+  }
+}
+
+function connectUsbStream() {
+  ensureUsbChannel();
+  if (document.hidden) {
+    releaseUsbLeader();
+    return;
+  }
+  usbLockWanted = true;
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+    fetchUsbSnapshotOnce();
+    if (usbLockQueued || state.usbEventSource) return;
+    usbLockQueued = true;
+    navigator.locks
+      .request("station_m_usb_sse_leader_v1", async () => {
+        try {
+          if (!usbLockWanted || document.hidden) return;
+          await new Promise((resolve) => {
+            usbLeaderRelease = resolve;
+            openDirectUsbEventSource({ asLeader: true });
+          });
+        } finally {
+          usbLeaderRelease = null;
+          usbLockQueued = false;
+        }
+      })
+      .catch(() => {
+        usbLeaderRelease = null;
+        usbLockQueued = false;
+      });
+    return;
+  }
+  openDirectUsbEventSource({ asLeader: false });
+}
+
+async function triggerManualUsbScan() {
+  const btn = $("#usbDetectBtn");
+  if (btn) btn.classList.add("scanning");
+  state.usbDismissedKeys.clear();
+  try {
+    const res = await api("/api/usb/scan", { method: "POST", timeoutMs: 8000 });
+    handleUsbPayload(res);
+    broadcastUsbPayload(res);
+    const devs = res.devices || [];
+    if (!devs.length) {
+      toast("Aucun smartphone détecté en USB (vérifiez le câble data)", "");
+    } else if (devs[0].confidence === "exact") {
+      toast(`📱 Détecté : ${devs[0].model} (${devs[0].probe_ms || 0} ms)`, "ok");
+    } else {
+      toast(`🔒 ${devs[0].brand} détecté — déverrouillez ou utilisez le mode Récupération / Fastboot`, "");
+    }
+  } catch (err) {
+    toast(err.message || "Erreur lors du scan USB", "err");
+  } finally {
+    if (btn) btn.classList.remove("scanning");
+  }
+}
+
+/* ── 4-Part "Tout chiffrer" Multi-Tier Overview Controller ──────────────────── */
+
+function toggleMultiPartTierInCart(partCat, qualityTier) {
+  const partData = state.multiPartData[partCat];
+  if (!partData || !Array.isArray(partData.tiers)) return;
+  const tier = partData.tiers.find((t) => t.quality_tier === qualityTier);
+  if (!tier) return;
+
+  const qKey = partData.query_key || `${partData.part_label}:${partData.device_model}`;
+  const item = {
+    id: `${qKey}::${tier.quality_tier}`,
+    query_key: qKey,
+    part_label: partData.part_label || "Pièce",
+    device_model: partData.device_model || state.multiPartModel,
+    quality_tier: tier.quality_tier,
+    quality_label: tier.short_label || tier.label,
+    client_price_ttc: Number(tier.client_price_ttc || 0),
+    cost_ttc: Number(tier.cost_ttc || 0),
+    shipping_ttc: Number(tier.shipping_ttc || 0),
+    warranty_reserve_eur: Number(tier.warranty_reserve_eur || 0),
+    median_ht: Number(tier.median_supplier_ht || 0),
+  };
+
+  const existingIdx = state.cart.findIndex((c) => c.query_key === qKey);
+  if (existingIdx >= 0) {
+    if (state.cart[existingIdx].quality_tier === tier.quality_tier) {
+      state.cart.splice(existingIdx, 1);
+      toast(`Retiré du panier : ${item.part_label} (${item.quality_label})`, "");
+    } else {
+      state.cart[existingIdx] = item;
+      toast(`Gamme mise à jour : ${item.part_label} (${item.quality_label})`, "ok");
+    }
+  } else {
+    state.cart.push(item);
+    toast(`Ajouté au panier : ${item.part_label} (${item.quality_label})`, "ok");
+  }
+
+  saveCartToStorage();
+  renderRepairCart();
+  pulseRepairCartDock();
+  renderMultiPartGrid();
+}
+
+function renderMultiPartGrid() {
+  const grid = $("#multiPartGrid");
+  if (!grid) return;
+
+  const order = ["ecran", "batterie", "connecteur", "vitre_arriere"];
+  const labels = {
+    ecran: "Écran",
+    batterie: "Batterie",
+    connecteur: "Connecteur de charge",
+    vitre_arriere: "Vitre arrière",
+  };
+
+  grid.innerHTML = order
+    .map((cat) => {
+      const p = state.multiPartData[cat];
+      const title = (p && p.part_label) || labels[cat];
+      const tiers = (p && Array.isArray(p.tiers) ? p.tiers : []).slice().sort((a, b) => (a.rank || 9) - (b.rank || 9));
+      const isDone = Boolean(p && p.done);
+      const compSup = Number((p && p.completed_suppliers) || 0);
+      const totSup = Number((p && p.total_suppliers) || 0);
+      const statusBadge = !p
+        ? `<span class="pill pill-neutral">En attente…</span>`
+        : !isDone
+        ? `<span class="pill pill-accent">${totSup > 0 ? `Fournisseurs ${compSup}/${totSup}…` : "Recherche…"}</span>`
+        : tiers.length
+        ? `<span class="pill pill-green">${tiers.length} gamme${tiers.length > 1 ? "s" : ""}</span>`
+        : `<span class="pill pill-neutral">0 offre</span>`;
+
+      let bodyHtml = "";
+      if (!p || (!isDone && !tiers.length)) {
+        bodyHtml = `<div class="mp-empty">${
+          totSup > 0 ? `Interrogation des fournisseurs (${compSup}/${totSup})…` : "Interrogation des fournisseurs B2B…"
+        }</div>`;
+      } else if (!tiers.length) {
+        bodyHtml = `<div class="mp-empty">Aucune offre disponible pour cette pièce.</div>`;
+      } else {
+        bodyHtml = `<div class="mp-tiers-list">${tiers
+          .map((t) => {
+            const isRec = t.badge === "Recommandé";
+            const badgeCls =
+              t.badge === "Recommandé"
+                ? "pill-gold"
+                : t.badge === "Officiel"
+                ? "pill-green"
+                : t.badge === "Dalle origine"
+                ? "pill-accent"
+                : "pill-neutral";
+            const netVal = t.net_margin_ttc !== undefined ? Number(t.net_margin_ttc) : Number(t.margin_ttc || 0);
+            const lowCls = netVal < 15 ? "low" : "";
+            const inCart = state.cart.some(
+              (c) => c.query_key === p.query_key && c.quality_tier === t.quality_tier
+            );
+            return `
+              <div class="mp-tier-row ${isRec ? "recommended" : ""}">
+                <div class="mp-tier-info">
+                  <div class="mp-tier-name">
+                    <span>${esc(t.short_label || t.label)}</span>
+                    <span class="pill ${badgeCls}" style="font-size:10px; padding:1px 6px;">${esc(t.badge)}</span>
+                  </div>
+                  <div class="mp-tier-margin tech-only ${lowCls}">
+                    Net : ${netVal >= 0 ? "+" : ""}${fmtEurExact(netVal)} · Méd. HT ${fmtEurExact(t.median_supplier_ht)}
+                  </div>
+                </div>
+                <div class="mp-tier-right">
+                  <span class="mp-tier-price mono">${fmtEur(t.client_price_ttc)}</span>
+                  <button type="button" class="mp-cart-btn ${inCart ? "in-cart" : ""}" data-mp-cart-cat="${esc(cat)}" data-mp-cart-tier="${esc(t.quality_tier)}" title="${inCart ? "Retirer du panier" : "Ajouter au panier multi-pièces"}">
+                    ${inCart ? "✓" : "+ Panier"}
+                  </button>
+                </div>
+              </div>
+            `;
+          })
+          .join("")}</div>`;
+      }
+
+      const detailBtn =
+        p && p.query
+          ? `<button type="button" class="btn btn-sm" data-mp-detail="${esc(p.query)}" data-mp-part="${esc(cat)}">Détails ↗</button>`
+          : "";
+
+      return `
+        <article class="mp-card">
+          <div class="mp-card-head">
+            <span class="mp-card-title">${esc(title)}</span>
+            <div style="display:flex; align-items:center; gap:6px;">
+              ${statusBadge}
+              ${detailBtn}
+            </div>
+          </div>
+          ${bodyHtml}
+        </article>
+      `;
+    })
+    .join("");
+
+  grid.querySelectorAll("[data-mp-cart-cat]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      toggleMultiPartTierInCart(btn.dataset.mpCartCat, btn.dataset.mpCartTier);
+    });
+  });
+
+  grid.querySelectorAll("[data-mp-detail]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const partMap = {
+        ecran: "écran",
+        batterie: "batterie",
+        connecteur: "connecteur de charge",
+        vitre_arriere: "vitre arrière",
+      };
+      setSelectedPart(partMap[btn.dataset.mpPart] || "écran");
+      startSearch(btn.dataset.mpDetail);
+    });
+  });
+}
+
+function startMultiPartQuote(modelName, brandHint = "", forceRefresh = false) {
+  const clean = (modelName || "").trim();
+  if (clean.length < 2) return;
+
+  switchTab("search");
+  closeActiveStream();
+  closeMultiPartStream();
+  setHasSearchResults(true);
+  setFiltersOpen(false);
+  setSessionsDrawerOpen(false);
+
+  if (brandHint) setSelectedBrand(_brandPillValue(brandHint));
+  $("#searchInput").value = clean;
+  updateClearButton();
+  loadDeviceVisual(clean);
+
+  state.multiPartModel = clean;
+  state.multiPartData = {};
+  $("#streamBar").style.display = "none";
+  $("#resultsContainer").innerHTML = "";
+  const sec = $("#multiPartSection");
+  if (sec) {
+    sec.style.display = "block";
+    setTimeout(() => {
+      const top = sec.getBoundingClientRect().top;
+      if (top < 0 || top > window.innerHeight - 160) {
+        sec.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    }, 60);
+  }
+  $("#multiPartTitle").textContent = clean.toUpperCase();
+  $("#multiPartStatusPill").textContent = "Interrogation 4 pièces en cours…";
+  $("#multiPartStatusPill").className = "pill pill-accent";
+  renderMultiPartGrid();
+
+  const modeParam = $("#modeSelect").value || "auto";
+  const url = `/api/search/multi-part/stream?model=${encodeURIComponent(clean)}&mode=${encodeURIComponent(modeParam)}&refresh=${forceRefresh ? "true" : "false"}`;
+  const es = new EventSource(url);
+  state.multiPartSource = es;
+
+  es.addEventListener("multi_meta", (ev) => {
+    const data = JSON.parse(ev.data);
+    if (data.model) {
+      state.multiPartModel = data.model;
+      $("#multiPartTitle").textContent = data.model.toUpperCase();
+    }
+    (data.parts || []).forEach((p) => {
+      state.multiPartData[p.part_category] = {
+        ...p,
+        tiers: [],
+        done: false,
+      };
+    });
+    renderMultiPartGrid();
+  });
+
+  es.addEventListener("part_update", (ev) => {
+    const data = JSON.parse(ev.data);
+    state.multiPartData[data.part_category] = data;
+    const doneCnt = Object.values(state.multiPartData).filter((x) => x.done).length;
+    $("#multiPartStatusPill").textContent = `${doneCnt}/4 pièces analysées`;
+    renderMultiPartGrid();
+  });
+
+  es.addEventListener("multi_done", () => {
+    $("#multiPartStatusPill").textContent = "4/4 pièces prêtes";
+    $("#multiPartStatusPill").className = "pill pill-green";
+    closeMultiPartStream();
+    loadSuppliers();
+    loadQuickAccess();
+    if (state.activeTab === "history") loadHistoryAndCache();
+  });
+
+  es.onerror = () => {
+    $("#multiPartStatusPill").textContent = "Analyse terminée";
+    closeMultiPartStream();
+  };
+}
+
+async function loadQuickAccess() {
+  const row = $("#quickAccessRow");
+  if (!row) return;
+  try {
+    const items = await api("/api/quick-access?days=90&limit=5");
+    if (!Array.isArray(items) || items.length === 0) return;
+
+    const hasRealStats = items.some((it) => !it.is_default && it.search_count > 0);
+    const labelText = hasRealStats ? "Top 5 (90 derniers jours) :" : "Accès rapide (Top 5 · 90 j) :";
+    row.innerHTML =
+      `<span class="chip-label">${labelText}</span>` +
+      items
+        .map((it) => {
+          const badge =
+            !it.is_default && it.search_count > 0
+              ? `<span class="chip-count" title="${it.search_count} recherche${it.search_count > 1 ? "s" : ""} sur les 90 derniers jours">×${it.search_count}</span>`
+              : "";
+          return `
+            <button type="button" class="chip chip-example"
+              data-part="${esc(it.part_value || "écran")}"
+              data-brand="${esc(it.brand || "")}"
+              data-model="${esc(it.device_model || "")}"
+              data-query="${esc(it.raw_query || "")}">
+              ${esc(it.label)}${badge}
+            </button>
+          `;
+        })
+        .join("");
+
+    row.querySelectorAll(".chip-example").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const partVal = btn.dataset.part || "écran";
+        if (partVal === "autre") {
+          setSelectedPart("autre");
+          $("#customPartInput").value = "";
+        } else {
+          setSelectedPart(partVal);
+        }
+        setSelectedBrand(btn.dataset.brand || "");
+        if (btn.dataset.model) {
+          $("#searchInput").value = btn.dataset.model;
+          updateClearButton();
+          submitSegmentedSearch();
+        } else if (btn.dataset.query) {
+          startSearch(btn.dataset.query);
+        }
+      });
+    });
+  } catch {
+    // Non-fatal on offline/startup glitch
+  }
+}
+
+(async function init() {
+  loadCartFromStorage();
+  wireEvents();
+  await Promise.all([loadSettings(), loadSuppliers(), loadQuickAccess()]);
+  renderRepairCart();
+  connectUsbStream();
+  // Vérification live silencieuse des sessions (au démarrage puis toutes les 5 min)
+  // pour que le vert/rouge reflète TOUJOURS l'état réel des fournisseurs.
+  maybeAutoVerifySessions();
+  setInterval(() => {
+    if (document.visibilityState === "visible") maybeAutoVerifySessions();
+  }, 5 * 60 * 1000);
+})();
