@@ -8,8 +8,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700;800&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=3.14" />
-  <link rel="stylesheet" href="/static/counter.css?v=1" />
+  <link rel="stylesheet" href="/static/styles.css?v=4.0" />
+  <link rel="stylesheet" href="/static/counter.css?v=4.2" />
 </head>
 <body>
   <!-- LED Transit Status Ticker (station-m.net signature) -->
@@ -54,6 +54,7 @@
           <option value="off">Live B2B (réel)</option>
           <option value="demo">Mode Démo (simulé)</option>
         </select>
+        <button type="button" id="openManualQuoteBtn" class="btn btn-sm tech-only" title="Ouvrir ou modifier manuellement le devis">✎ Devis</button>
         <button id="clientModeBtn" class="btn btn-gold" title="Masquer les prix d'achat et marges pour montrer l'écran au client (touche C)">
           <span>Affichage client</span>
           <span class="kbd tech-only">C</span>
@@ -86,33 +87,26 @@
       </div>
 
       <div class="search-hero">
-        <div class="counter-heading">
-          <div>
-            <span class="counter-kicker">STATION M <span aria-hidden="true">/</span> COMPTOIR</span>
-            <h1>Devis réparation</h1>
-          </div>
-          <div class="counter-shortcut" aria-hidden="true"><kbd>/</kbd> Recherche rapide</div>
-        </div>
-
         <form id="searchForm" class="search-command" autocomplete="off">
-          <label class="counter-step" for="searchInput"><span aria-hidden="true">01</span> Appareil</label>
+          <label class="sr-only" for="searchInput">Appareil</label>
           <div class="command-bar-row">
             <div class="autocomplete-wrap">
-              <svg class="search-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg class="search-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="11" cy="11" r="8"></circle>
                 <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
               </svg>
               <input
                 type="text"
                 id="searchInput"
-                placeholder="Ex. iPhone 15 Pro, Galaxy S26 Ultra ou A3106"
+                placeholder="Modèle ou code matériel (ex. iPhone 15 Pro, S26 Ultra, A3106…)"
                 autofocus
               />
+              <kbd class="search-kbd-hint tech-only" aria-hidden="true" title="Raccourci : /">/</kbd>
               <button type="button" id="clearSearchBtn" class="clear-search-btn" aria-label="Effacer">×</button>
               <div id="modelAutocomplete" class="autocomplete-list" role="listbox"></div>
             </div>
             <button type="submit" id="searchSubmitBtn" class="btn btn-primary search-submit">
-              Voir les tarifs <span aria-hidden="true">→</span>
+              Chercher <span aria-hidden="true">→</span>
             </button>
             <button type="button" id="usbDetectBtn" class="usb-detect-btn tech-only" title="Scanner les téléphones branchés en USB (sans mode développeur ni débogage USB)">
               <span id="usbStatusDot" class="usb-status-dot"></span>
@@ -125,7 +119,7 @@
             </button>
           </div>
 
-          <h2 class="counter-step counter-step-part" id="counterPartLabel"><span aria-hidden="true">02</span> Pièce à remplacer</h2>
+          <span class="sr-only" id="counterPartLabel">Pièce à remplacer</span>
           <div class="part-strip-row">
             <div class="part-radios" id="partRadios" role="radiogroup" aria-labelledby="counterPartLabel">
               <label class="part-radio-label checked">
@@ -290,6 +284,7 @@
             </div>
             <div class="stream-controls">
               <button type="button" id="toggleSupplierPillsBtn" class="btn btn-sm tech-only" aria-expanded="false" aria-controls="supplierPills">Sources ▾</button>
+              <button type="button" id="toggleHistoryChartBtn" class="btn btn-sm tech-only" style="display:none;" aria-expanded="false" aria-controls="priceHistoryPanel" title="Afficher ou masquer la courbe d'évolution des prix">Courbe prix</button>
               <button type="button" id="toggleVisualAsideBtn" class="btn btn-sm tech-only" style="display:none;" title="Afficher ou masquer la fiche photo HD du modèle">Masquer photo</button>
               <button type="button" id="copyQuoteBtn" class="btn btn-sm btn-gold" disabled>Copier devis client</button>
               <button type="button" id="forceRefreshBtn" class="btn btn-sm tech-only">↻ Actualiser</button>
@@ -350,15 +345,21 @@
               <div class="counter-empty-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h7l4 4v14H7zM14 3v5h4M10 12h5m-5 4h5"/></svg>
               </div>
-              <div>
-                <h2>03 · Comparer les tarifs</h2>
-                <p>Choisissez un appareil et une pièce. Les prix TTC, pose comprise, s'afficheront ici par qualité de pièce.</p>
+              <div class="counter-empty-copy">
+                <h2>Tapez un modèle ou branchez un téléphone en USB</h2>
+                <p>Les gammes tarifaires et le comparatif complet des offres fournisseurs s'affichent immédiatement sans défilement.</p>
+                <div class="counter-shortcuts-row tech-only" aria-label="Raccourcis clavier">
+                  <span><kbd>/</kbd> Rechercher</span>
+                  <span><kbd>1</kbd>–<kbd>4</kbd> Inspecter une gamme</span>
+                  <span><kbd>C</kbd> Affichage client</span>
+                  <span><kbd>Échap</kbd> Fermer</span>
+                </div>
               </div>
             </div>
           </div>
 
-          <!-- Courbe d'évolution historique des prix (1M / 3M / 1An · Médian HT ↔ Prix Client TTC) -->
-          <section id="priceHistoryPanel" class="price-history-panel tech-only" style="display:none;" aria-label="Évolution historique des prix">
+          <!-- Courbe d'évolution historique des prix (à la demande depuis la barre de résultats) -->
+          <section id="priceHistoryPanel" class="price-history-panel tech-only is-collapsed" style="display:none;" aria-label="Évolution historique des prix">
             <div class="ph-head">
               <div>
                 <span class="eyebrow">BASE LOCALE INDEXÉE · TENDANCE TARIFAIRE</span>
@@ -374,6 +375,7 @@
                   <button type="button" class="ph-seg-btn active" data-history-range="3M">3M</button>
                   <button type="button" class="ph-seg-btn" data-history-range="1Y">1An</button>
                 </div>
+                <button type="button" id="closeHistoryChartBtn" class="btn btn-sm" aria-label="Masquer la courbe" title="Masquer">×</button>
               </div>
             </div>
             <div id="priceHistorySummary" class="ph-summary"></div>
@@ -390,14 +392,49 @@
               <span class="eyebrow">DEVIS MULTI-PIÈCES · COMPTOIR</span>
               <h3 class="cart-title">Détail du panier réparation</h3>
             </div>
-            <label class="cart-discount-ctrl tech-only" title="Remise main-d'œuvre appliquée automatiquement sur chaque pièce supplémentaire (2e, 3e...)">
-              <input type="checkbox" id="cartBundleToggle" checked />
-              <span>Remise pack :</span>
-              <input type="number" id="cartBundleAmount" class="cart-discount-input mono" min="0" max="150" step="5" value="15" />
-              <span>€ / pièce sup.</span>
-            </label>
+            <div class="cart-discounts-group tech-only">
+              <label class="cart-discount-ctrl" title="Remise main-d'œuvre appliquée automatiquement sur chaque pièce supplémentaire (2e, 3e...)">
+                <input type="checkbox" id="cartBundleToggle" checked />
+                <span>Remise pack :</span>
+                <input type="number" id="cartBundleAmount" class="cart-discount-input mono" min="0" max="150" step="5" value="15" />
+                <span>€ / sup.</span>
+              </label>
+              <label class="cart-discount-ctrl" title="Geste commercial / remise manuelle globale TTC">
+                <span>Remise libre :</span>
+                <input type="number" id="cartManualDiscount" class="cart-discount-input mono" min="0" max="999" step="5" value="0" />
+                <span>€</span>
+              </label>
+            </div>
           </div>
+
+          <div id="cartMetaBar" class="cart-meta-bar">
+            <input type="text" id="cartClientName" class="cart-meta-input" placeholder="Nom du client (optionnel — imprimé sur le devis)" aria-label="Nom du client" />
+            <input type="text" id="cartClientPhone" class="cart-meta-input" placeholder="Téléphone" aria-label="Téléphone client" />
+            <input type="text" id="cartNoteInput" class="cart-meta-input" placeholder="Note / délai (ex. Pièce commandée 24h)" aria-label="Note sur le devis" />
+          </div>
+
           <div id="repairCartItems" class="cart-items"></div>
+
+          <form id="cartCustomLineForm" class="cart-custom-form tech-only" autocomplete="off">
+            <input type="text" id="customLineTitle" class="cart-meta-input" placeholder="Ajouter une ligne manuelle (ex. Désoxydation, Verre trempé…)" aria-label="Libellé de la prestation" required />
+            <input type="text" id="customLineModel" class="cart-meta-input" placeholder="Appareil / détail" aria-label="Appareil ou détail" />
+            <select id="customLineQuality" class="cart-meta-input" aria-label="Qualité ou garantie">
+              <option value="custom">Prestation atelier</option>
+              <option value="compatible">Compatible</option>
+              <option value="original">Origine / Service Pack</option>
+            </select>
+            <input type="number" id="customLinePrice" class="cart-meta-input mono" min="0" step="1" placeholder="Prix €" aria-label="Prix client TTC" required />
+            <button type="submit" class="btn btn-sm btn-primary">+ Ajouter</button>
+          </form>
+
+          <div class="cart-quick-presets tech-only" aria-label="Ajouts rapides">
+            <span class="chip-label">Ajouts rapides :</span>
+            <button type="button" class="chip cart-quick-preset" data-preset-title="Verre trempé posé" data-preset-quality="custom" data-preset-label="Accessoire posé" data-preset-price="15">+ Verre trempé 15 €</button>
+            <button type="button" class="chip cart-quick-preset" data-preset-title="Désoxydation carte mère" data-preset-quality="custom" data-preset-label="Prestation atelier" data-preset-price="30">+ Désoxydation 30 €</button>
+            <button type="button" class="chip cart-quick-preset" data-preset-title="Sauvegarde / transfert données" data-preset-quality="custom" data-preset-label="Prestation atelier" data-preset-price="20">+ Sauvegarde 20 €</button>
+            <button type="button" class="chip cart-quick-preset" data-preset-title="Diagnostic atelier" data-preset-quality="custom" data-preset-label="Prestation atelier" data-preset-price="20">+ Diagnostic 20 €</button>
+          </div>
+
           <div id="repairCartTotals" class="cart-totals"></div>
         </div>
         <div class="cart-dock-bar">
@@ -407,7 +444,7 @@
             <span id="cartDockTotal" class="cart-dock-total mono">0 € TTC</span>
             <span id="cartDockDiscount" class="pill pill-green" style="display:none;"></span>
             <span id="cartDockMargin" class="pill pill-green tech-only" style="display:none;"></span>
-            <span id="cartDockChevron" class="cart-dock-chevron">Détails ▲</span>
+            <span id="cartDockChevron" class="cart-dock-chevron">Modifier ▲</span>
           </button>
           <div class="cart-head-actions">
             <button type="button" id="copyCartQuoteBtn" class="btn btn-sm btn-gold">Copier devis</button>
@@ -844,6 +881,6 @@
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
   <script src="/static/models_catalog.js?v=3.13"></script>
-  <script src="/static/app.js?v=3.14"></script>
+  <script src="/static/app.js?v=4.3"></script>
 </body>
 </html>

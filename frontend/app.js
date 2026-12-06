@@ -39,6 +39,19 @@ const state = {
   cartExpanded: false,
   visualAsideHidden: true,
   techDetailsOpen: false,
+  selectedTierKey: null,
+  inspectorShowAll: false,
+  offerFilterInStock: false,
+  offerFilterBrand: "",
+  offerSort: "price_asc",
+  historyChartOpen: false,
+  fromHistoryFallback: false,
+  cartManualDiscount: 0,
+  cartClientName: "",
+  cartClientPhone: "",
+  cartNote: "",
+  cartForceOpen: false,
+  editingTierPriceKey: null,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -167,7 +180,7 @@ function setCartExpanded(open) {
   const btn = $("#toggleCartDrawerBtn");
   if (btn) btn.setAttribute("aria-expanded", String(state.cartExpanded));
   const chev = $("#cartDockChevron");
-  if (chev) chev.textContent = state.cartExpanded ? "Réduire ▼" : "Détails ▲";
+  if (chev) chev.textContent = state.cartExpanded ? "Réduire ▼" : "Modifier ▲";
 }
 
 function setHasSearchResults(active) {
@@ -216,7 +229,10 @@ function switchTab(tab) {
     p.classList.toggle("active", p.id === `view-${tab}`)
   );
 
-  document.body.classList.toggle("has-cart-dock", tab === "search" && state.cart.length > 0);
+  document.body.classList.toggle(
+    "has-cart-dock",
+    tab === "search" && (state.cart.length > 0 || state.cartForceOpen)
+  );
   if (tab !== "search") setSessionsDrawerOpen(false);
 
   if (tab === "suppliers") loadSuppliers();
@@ -276,6 +292,24 @@ function startSearch(query, { forceRefresh = false } = {}) {
   state.currentTiers = [];
   state.lastTierPrices = {};
   state.openTierDrawers.clear();
+  state.selectedTierKey = null;
+  state.inspectorShowAll = false;
+  state.offerFilterInStock = false;
+  state.offerFilterBrand = "";
+  state.historyChartOpen = false;
+  state.fromHistoryFallback = false;
+  state.lastHistoryData = null;
+
+  const histPanel = $("#priceHistoryPanel");
+  if (histPanel) {
+    histPanel.classList.add("is-collapsed");
+    histPanel.style.display = "none";
+  }
+  const histBtn = $("#toggleHistoryChartBtn");
+  if (histBtn) {
+    histBtn.style.display = "none";
+    histBtn.setAttribute("aria-expanded", "false");
+  }
 
   updateClearButton();
   switchTab("search");
@@ -458,14 +492,422 @@ function startSearch(query, { forceRefresh = false } = {}) {
   };
 }
 
+function getOfferUrl(offer) {
+  const supObj = state.suppliers.find((s) => s.id === offer.supplier_id);
+  const fallbackSearch = supObj
+    ? supObj.search_url.replace("{query}", encodeURIComponent(state.currentQuery || offer.product_title))
+    : "";
+  return offer.product_url || fallbackSearch || "#";
+}
+
+function selectInspectorTier(tierKey, { showAll = false } = {}) {
+  state.inspectorShowAll = Boolean(showAll);
+  if (!showAll && tierKey) {
+    state.selectedTierKey = tierKey;
+  }
+  state.offerFilterBrand = "";
+
+  $$("#resultsContainer .tier-card").forEach((card) => {
+    const active = !state.inspectorShowAll && card.dataset.selectTier === state.selectedTierKey;
+    card.classList.toggle("is-selected", active);
+    const btn = card.querySelector(".tier-inspect-label");
+    if (btn) btn.textContent = active ? "Affiché ✓" : "Voir offres →";
+  });
+
+  renderTierInspector(state.currentTiers, { fromHistoryFallback: state.fromHistoryFallback });
+}
+
+function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
+  const mount = $("#tierInspector");
+  if (!mount) return;
+  if (!Array.isArray(tiers) || tiers.length === 0) {
+    mount.innerHTML = "";
+    mount.style.display = "none";
+    return;
+  }
+  mount.style.display = "flex";
+
+  if (!state.inspectorShowAll) {
+    const valid = tiers.some((t) => t.quality_tier === state.selectedTierKey);
+    if (!valid) state.selectedTierKey = tiers[0].quality_tier;
+  }
+
+  const activeTier = state.inspectorShowAll
+    ? null
+    : tiers.find((t) => t.quality_tier === state.selectedTierKey) || tiers[0];
+
+  const totalOffersAll = tiers.reduce((acc, t) => acc + Number(t.offer_count || (t.offers || []).length || 0), 0);
+
+  const tabsHtml = [
+    ...tiers.map((t, idx) => {
+      const active = !state.inspectorShowAll && t.quality_tier === activeTier?.quality_tier;
+      const count = Number(t.offer_count || (t.offers || []).length || 0);
+      return `
+        <button type="button" class="inspector-tab ${active ? "active" : ""}" data-inspector-tier="${esc(t.quality_tier)}">
+          <span class="kbd-num">${idx + 1}</span>
+          <span>${esc(t.short_label || t.label)}</span>
+          <span class="inspector-tab-count mono">${count}</span>
+        </button>
+      `;
+    }),
+    tiers.length > 1
+      ? `<button type="button" class="inspector-tab ${state.inspectorShowAll ? "active" : ""}" data-inspector-all="1">
+          <span>Toutes les offres</span>
+          <span class="inspector-tab-count mono">${totalOffersAll}</span>
+        </button>`
+      : "",
+  ].join("");
+
+  let rawOffers = [];
+  if (state.inspectorShowAll) {
+    tiers.forEach((t) => {
+      (t.offers || []).forEach((o) => {
+        rawOffers.push({
+          ...o,
+          _tierLabel: t.short_label || t.label,
+          _tierMedianHt: Number(t.median_supplier_ht || 0),
+        });
+      });
+    });
+  } else if (activeTier) {
+    rawOffers = (activeTier.offers || []).map((o) => ({
+      ...o,
+      _tierLabel: activeTier.short_label || activeTier.label,
+      _tierMedianHt: Number(activeTier.median_supplier_ht || 0),
+    }));
+  }
+
+  // Brand chips computed from current tier(s) offers
+  const brandCounts = new Map();
+  let unknownBrandCount = 0;
+  for (const o of rawOffers) {
+    if (o.part_brand_known && o.part_brand) {
+      brandCounts.set(o.part_brand, (brandCounts.get(o.part_brand) || 0) + 1);
+    } else {
+      unknownBrandCount += 1;
+    }
+  }
+  const brandEntries = Array.from(brandCounts.entries()).sort((a, b) => b[1] - a[1]);
+  const brandChipsHtml =
+    rawOffers.length > 0 && (brandEntries.length > 0 || unknownBrandCount > 0)
+      ? `<div class="inspector-brand-chips">
+          <button type="button" class="brand-filter-chip ${!state.offerFilterBrand ? "active" : ""}" data-offer-brand="">Toutes marques</button>
+          ${brandEntries
+            .map(
+              ([bName, cnt]) =>
+                `<button type="button" class="brand-filter-chip ${state.offerFilterBrand === bName ? "active" : ""}" data-offer-brand="${esc(bName)}">${esc(bName)} ×${cnt}</button>`
+            )
+            .join("")}
+          ${
+            unknownBrandCount > 0
+              ? `<button type="button" class="brand-filter-chip unknown ${state.offerFilterBrand === "__unknown__" ? "active" : ""}" data-offer-brand="__unknown__">⚠ Non précisée ×${unknownBrandCount}</button>`
+              : ""
+          }
+        </div>`
+      : "";
+
+  // KPI strip for selected tier (or summary across all tiers)
+  let metricsHtml = "";
+  if (activeTier) {
+    const rangeTxt =
+      activeTier.min_supplier_ht === activeTier.max_supplier_ht
+        ? fmtEurExact(activeTier.min_supplier_ht)
+        : `${fmtEurExact(activeTier.min_supplier_ht)}–${fmtEurExact(activeTier.max_supplier_ht)}`;
+    const netMargin =
+      activeTier.net_margin_ttc !== undefined
+        ? Number(activeTier.net_margin_ttc)
+        : Number(activeTier.margin_ttc || 0);
+    const netPct = Number(activeTier.net_margin_pct || 0);
+    const netCls = netMargin < 0 ? "neg-margin" : netMargin < 15 ? "low-margin" : "";
+    const shipTtc = Number(activeTier.shipping_ttc || 0);
+    const savEur = Number(activeTier.warranty_reserve_eur || 0);
+    const savPct = Number(activeTier.warranty_reserve_pct || 0);
+
+    metricsHtml = `
+      <div class="inspector-kpis">
+        <span class="ikpi"><span class="ikpi-k">Médian HT</span><span class="ikpi-v mono">${fmtEurExact(activeTier.median_supplier_ht)}</span></span>
+        <span class="ikpi"><span class="ikpi-k">Plage HT</span><span class="ikpi-v mono">${rangeTxt}</span></span>
+        <span class="ikpi"><span class="ikpi-k">Achat TTC</span><span class="ikpi-v mono">${fmtEurExact(activeTier.cost_ttc)}</span></span>
+        <span class="ikpi"><span class="ikpi-k">Marge brute</span><span class="ikpi-v mono">+${fmtEurExact(activeTier.margin_ttc)}</span></span>
+        <span class="ikpi"><span class="ikpi-k">Port / SAV</span><span class="ikpi-v mono">−${fmtEurExact(shipTtc)} / −${fmtEurExact(savEur)} (${savPct}%)</span></span>
+        <span class="ikpi net ${netCls}" title="Marge nette réelle après port TTC et provision casse/SAV">
+          <span class="ikpi-k">Marge nette</span>
+          <span class="ikpi-v mono">${netMargin >= 0 ? "+" : ""}${fmtEurExact(netMargin)} (${netPct.toFixed(0)} %)</span>
+        </span>
+      </div>
+    `;
+  } else {
+    metricsHtml = `
+      <div class="inspector-kpis">
+        <span class="ikpi"><span class="ikpi-k">Vue globale</span><span class="ikpi-v">${tiers.length} gammes · ${rawOffers.length} offres fournisseurs</span></span>
+      </div>
+    `;
+  }
+
+  // Apply stock & brand filters
+  let filtered = rawOffers.filter((o) => {
+    if (state.offerFilterInStock && !o.in_stock) return false;
+    if (state.offerFilterBrand === "__unknown__" && o.part_brand_known) return false;
+    if (state.offerFilterBrand && state.offerFilterBrand !== "__unknown__" && o.part_brand !== state.offerFilterBrand) {
+      return false;
+    }
+    return true;
+  });
+
+  // Sort offers
+  filtered.sort((a, b) => {
+    if (state.offerSort === "stock_first") {
+      if (Boolean(a.in_stock) !== Boolean(b.in_stock)) return a.in_stock ? -1 : 1;
+      return Number(a.price_ht || 0) - Number(b.price_ht || 0);
+    }
+    if (state.offerSort === "supplier") {
+      const cmp = String(a.supplier_name || "").localeCompare(String(b.supplier_name || ""), "fr");
+      return cmp !== 0 ? cmp : Number(a.price_ht || 0) - Number(b.price_ht || 0);
+    }
+    return Number(a.price_ht || 0) - Number(b.price_ht || 0);
+  });
+
+  // Lowest in-stock price for "Meilleur prix" highlight
+  const inStockPrices = rawOffers.filter((o) => o.in_stock).map((o) => Number(o.price_ht || Infinity));
+  const bestInStockHt = inStockPrices.length
+    ? Math.min(...inStockPrices)
+    : rawOffers.length
+    ? Math.min(...rawOffers.map((o) => Number(o.price_ht || Infinity)))
+    : Infinity;
+
+  const isFallbackTier = Boolean(fromHistoryFallback || (activeTier && activeTier.is_history_fallback));
+
+  let bodyHtml = "";
+  if (isFallbackTier && rawOffers.length === 0 && activeTier) {
+    bodyHtml = `
+      <div class="inspector-history-box">
+        <div>
+          <strong>Tarif issu de l'historique local (${esc(formatDayFr(activeTier.recorded_day))})</strong> — aucune offre fournisseur en direct n'est disponible pour cette gamme.
+          Médian enregistré : <strong class="mono">${fmtEurExact(activeTier.median_supplier_ht)} HT</strong> (${activeTier.supplier_count} fourn.).
+        </div>
+        <button type="button" class="btn btn-sm btn-primary" id="inspectorRefreshLiveBtn">↻ Relancer en direct</button>
+      </div>
+    `;
+  } else if (filtered.length === 0) {
+    bodyHtml = `
+      <div class="inspector-empty">
+        Aucune offre ne correspond aux filtres actifs (${state.offerFilterInStock ? "En stock uniquement" : ""}${state.offerFilterBrand ? ` · ${state.offerFilterBrand === "__unknown__" ? "Non précisée" : esc(state.offerFilterBrand)}` : ""}).
+        <button type="button" class="btn btn-sm" id="resetOfferFiltersBtn" style="margin-left:8px;">Réinitialiser les filtres</button>
+      </div>
+    `;
+  } else {
+    const rowsHtml = filtered
+      .map((o) => {
+        const href = getOfferUrl(o);
+        const priceHt = Number(o.price_ht || 0);
+        const isBest = Math.abs(priceHt - bestInStockHt) < 0.005 && (o.in_stock || inStockPrices.length === 0);
+        const medianHt = Number(o._tierMedianHt || 0);
+        const deltaHt = medianHt > 0 ? priceHt - medianHt : 0;
+        let deltaHtml = "";
+        if (medianHt > 0) {
+          if (deltaHt <= -0.05) {
+            deltaHtml = `<span class="delta-median cheaper">${fmtEurExact(deltaHt)} vs méd.</span>`;
+          } else if (deltaHt >= 0.05) {
+            deltaHtml = `<span class="delta-median pricier">+${fmtEurExact(deltaHt)} vs méd.</span>`;
+          } else {
+            deltaHtml = `<span class="delta-median same">= médian</span>`;
+          }
+        }
+
+        const brandName = o.part_brand || "Non précisée";
+        const brandBadge = o.part_brand_known
+          ? `<span class="offer-brand-badge known">${esc(brandName)}</span>`
+          : `<span class="offer-brand-badge unknown" title="Marque non précisée dans l'annonce">⚠ ${esc(brandName)}</span>`;
+        const specsBadge = o.part_specs
+          ? `<span class="offer-spec-badge">${esc(o.part_specs)}</span>`
+          : "";
+        const refBadge = o.part_ref
+          ? `<span class="offer-ref-badge mono">Réf. ${esc(o.part_ref)}</span>`
+          : "";
+        const tierTag = state.inspectorShowAll
+          ? `<span class="offer-tier-tag">${esc(o._tierLabel)}</span>`
+          : "";
+
+        return `
+          <tr class="${isBest ? "is-best" : ""} ${o.in_stock ? "" : "is-out"}" data-offer-href="${esc(href)}" tabindex="0" title="Cliquer pour ouvrir la fiche fournisseur">
+            <td class="col-sup">
+              <div class="sup-cell">
+                <span class="sup-name-line">
+                  <span class="stock-dot ${o.in_stock ? "in" : "out"}"></span>
+                  <span>${esc(o.supplier_name)}</span>
+                </span>
+                <span class="stock-pill ${o.in_stock ? "in" : "out"}">${o.in_stock ? "En stock" : "Rupture"}</span>
+              </div>
+            </td>
+            <td class="col-brand">
+              <div class="brand-cell">
+                ${brandBadge}
+                ${specsBadge}
+                ${refBadge}
+              </div>
+            </td>
+            <td class="col-title">
+              <div class="title-cell">
+                ${tierTag}
+                <span class="offer-title-lg">${esc(o.product_title)}</span>
+              </div>
+            </td>
+            <td class="col-price">
+              <div class="price-cell-wrap">
+                <span class="price-ht-lg mono">${fmtEurExact(priceHt)} HT</span>
+                <span class="price-sub-badges">
+                  ${isBest ? `<span class="best-price-pill">Meilleur prix</span>` : ""}
+                  ${deltaHtml}
+                </span>
+              </div>
+            </td>
+            <td class="col-action">
+              <a class="offer-open-btn" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Ouvrir ↗</a>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    bodyHtml = `
+      <div class="inspector-table-wrap">
+        <table class="offers-table">
+          <thead>
+            <tr>
+              <th>Fournisseur</th>
+              <th>Marque &amp; Specs</th>
+              <th>Désignation produit</th>
+              <th class="col-price">Prix achat HT</th>
+              <th class="col-action">Lien</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rowsHtml}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  mount.innerHTML = `
+    <div class="inspector-head">
+      <div class="inspector-tier-tabs" role="tablist" aria-label="Gammes de qualité">
+        ${tabsHtml}
+      </div>
+      <div class="inspector-controls">
+        <button type="button" class="inspector-stock-btn ${state.offerFilterInStock ? "active" : ""}" id="toggleInStockFilterBtn" aria-pressed="${state.offerFilterInStock}">
+          ${state.offerFilterInStock ? "✓ En stock uniquement" : "En stock uniquement"}
+        </button>
+        <select id="offerSortSelect" class="mode-select" style="min-height:30px; padding:4px 26px 4px 10px; font-size:12px;" aria-label="Trier les offres">
+          <option value="price_asc" ${state.offerSort === "price_asc" ? "selected" : ""}>Prix HT ↑</option>
+          <option value="stock_first" ${state.offerSort === "stock_first" ? "selected" : ""}>En stock d'abord</option>
+          <option value="supplier" ${state.offerSort === "supplier" ? "selected" : ""}>Fournisseur A–Z</option>
+        </select>
+      </div>
+    </div>
+    <div class="inspector-metrics-bar">
+      ${metricsHtml}
+      ${brandChipsHtml}
+    </div>
+    ${bodyHtml}
+  `;
+
+  mount.querySelectorAll("[data-inspector-tier]").forEach((btn) => {
+    btn.addEventListener("click", () => selectInspectorTier(btn.dataset.inspectorTier, { showAll: false }));
+  });
+  mount.querySelector("[data-inspector-all]")?.addEventListener("click", () => {
+    selectInspectorTier(null, { showAll: true });
+  });
+  mount.querySelector("#toggleInStockFilterBtn")?.addEventListener("click", () => {
+    state.offerFilterInStock = !state.offerFilterInStock;
+    renderTierInspector(state.currentTiers, { fromHistoryFallback: state.fromHistoryFallback });
+  });
+  mount.querySelector("#offerSortSelect")?.addEventListener("change", (e) => {
+    state.offerSort = e.target.value || "price_asc";
+    renderTierInspector(state.currentTiers, { fromHistoryFallback: state.fromHistoryFallback });
+  });
+  mount.querySelectorAll("[data-offer-brand]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.dataset.offerBrand || "";
+      state.offerFilterBrand = state.offerFilterBrand === val ? "" : val;
+      renderTierInspector(state.currentTiers, { fromHistoryFallback: state.fromHistoryFallback });
+    });
+  });
+  mount.querySelector("#resetOfferFiltersBtn")?.addEventListener("click", () => {
+    state.offerFilterInStock = false;
+    state.offerFilterBrand = "";
+    renderTierInspector(state.currentTiers, { fromHistoryFallback: state.fromHistoryFallback });
+  });
+  mount.querySelector("#inspectorRefreshLiveBtn")?.addEventListener("click", () => {
+    if (state.currentQuery) startSearch(state.currentQuery, { forceRefresh: true });
+  });
+  mount.querySelectorAll("tbody tr[data-offer-href]").forEach((row) => {
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("a, button")) return;
+      const href = row.dataset.offerHref;
+      if (href && href !== "#") window.open(href, "_blank", "noopener,noreferrer");
+    });
+    row.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        const href = row.dataset.offerHref;
+        if (href && href !== "#") window.open(href, "_blank", "noopener,noreferrer");
+      }
+    });
+  });
+}
+
+function overrideTierPrice(qualityTier, newPriceTtc) {
+  const tier = state.currentTiers.find((t) => t.quality_tier === qualityTier);
+  if (!tier) return;
+  if (tier._auto_client_price_ttc === undefined) {
+    tier._auto_client_price_ttc = Number(tier.client_price_ttc || 0);
+  }
+  const parsed = Number(newPriceTtc);
+  if (Number.isNaN(parsed)) return;
+  const price = Math.max(0, Math.round(parsed * 100) / 100);
+  const costTtc = Number(tier.cost_ttc || 0);
+  const shipTtc = Number(tier.shipping_ttc || 0);
+  const savEur = Number(tier.warranty_reserve_eur || 0);
+
+  tier.client_price_ttc = price;
+  tier._manual_override = Math.abs(price - tier._auto_client_price_ttc) > 0.005;
+  tier.margin_ttc = Math.round((price - costTtc) * 100) / 100;
+  tier.net_margin_ttc = Math.round((price - costTtc - shipTtc - savEur) * 100) / 100;
+  tier.net_margin_pct = price > 0 ? Math.round((tier.net_margin_ttc / price) * 1000) / 10 : 0;
+  state.editingTierPriceKey = null;
+
+  const qKey = state.currentQueryKey || `${state.currentPartLabel}:${state.currentDeviceModel}`;
+  const cartMatch = state.cart.find((c) => c.query_key === qKey && c.quality_tier === qualityTier);
+  if (cartMatch) {
+    cartMatch.client_price_ttc = price;
+    saveCartToStorage();
+    renderRepairCart();
+  }
+
+  renderTiers(state.currentTiers, { fromCache: true, fromHistoryFallback: state.fromHistoryFallback });
+  renderPrintQuoteSheet();
+}
+
 function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } = {}) {
   state.currentTiers = tiers;
+  state.fromHistoryFallback = Boolean(fromHistoryFallback);
   $("#copyQuoteBtn").disabled = tiers.length === 0;
 
+  if (tiers.length > 0 && !state.inspectorShowAll) {
+    const stillValid = tiers.some((t) => t.quality_tier === state.selectedTierKey);
+    if (!stillValid) state.selectedTierKey = tiers[0].quality_tier;
+  }
+
+  const countCls = tiers.length <= 2 ? `tiers-count-${tiers.length}` : "";
+
   const html = `
-    <div class="tiers-grid">
+    <div class="tiers-grid ${countCls}">
       ${tiers
-        .map((tier) => {
+        .map((tier, idx) => {
+          if (tier._auto_client_price_ttc === undefined) {
+            tier._auto_client_price_ttc = Number(tier.client_price_ttc || 0);
+          }
           const prev = state.lastTierPrices[tier.quality_tier];
           const changed =
             prev !== undefined &&
@@ -478,6 +920,8 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
           const isRecommended =
             tier.quality_tier === "oled_compatible" || tier.quality_tier === "sans_message";
           const isFallbackTier = Boolean(tier.is_history_fallback || fromHistoryFallback);
+          const isSelected = !state.inspectorShowAll && tier.quality_tier === state.selectedTierKey;
+          const isEditingPrice = state.editingTierPriceKey === tier.quality_tier;
           const badgeClass =
             tier.badge === "Officiel"
               ? "pill-accent"
@@ -487,138 +931,41 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
               ? "pill-amber"
               : "pill-neutral";
 
-          const isOpen = state.openTierDrawers.has(tier.quality_tier);
-          const rangeTxt =
-            tier.min_supplier_ht === tier.max_supplier_ht
-              ? fmtEurExact(tier.min_supplier_ht)
-              : `${fmtEurExact(tier.min_supplier_ht)} – ${fmtEurExact(tier.max_supplier_ht)}`;
-
-          const offersHtml = (tier.offers || [])
-            .map((o) => {
-              const supObj = state.suppliers.find((s) => s.id === o.supplier_id);
-              const fallbackSearch = supObj
-                ? supObj.search_url.replace("{query}", encodeURIComponent(state.currentQuery || o.product_title))
-                : "";
-              const href = o.product_url || fallbackSearch;
-              const stockLabel = o.in_stock ? "En stock" : "Rupture";
-              const stockStyle = o.in_stock
-                ? "color:#0F7A52; background:#ECFDF5; border:1px solid #A7F3D0;"
-                : "color:#B91C1C; background:#FEF2F2; border:1px solid #FECACA;";
-
-              const brandName = o.part_brand || "Non précisée";
-              const brandKnown = Boolean(o.part_brand_known);
-              const brandBadge = brandKnown
-                ? `<span class="offer-brand-badge known" title="Marque pièce reconnue">Marque : <strong>${esc(brandName)}</strong></span>`
-                : `<span class="offer-brand-badge unknown" title="Marque non reconnue ou absente du titre — cliquez pour vérifier l'annonce">⚠ Marque : <strong>${esc(brandName)}</strong></span>`;
-              const specsBadge = o.part_specs
-                ? `<span class="offer-spec-badge" title="Technologie / spécification détectée dans l'annonce">${esc(o.part_specs)}</span>`
-                : "";
-              const refBadge = o.part_ref
-                ? `<span class="offer-ref-badge mono" title="Numéro d'identification / référence pièce">Réf. ${esc(o.part_ref)}</span>`
-                : "";
-
-              return `
-              <a class="offer-row" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${stockLabel} chez ${esc(o.supplier_name)} — cliquer pour ouvrir l'article">
-                <div class="offer-info">
-                  <div class="offer-meta-row">
-                    <span class="stock-dot ${o.in_stock ? "in" : "out"}" title="${stockLabel}"></span>
-                    <span class="offer-sup">${esc(o.supplier_name)}</span>
-                    <span style="font-size:10px; font-weight:700; padding:1px 6px; border-radius:999px; ${stockStyle}">${stockLabel}</span>
-                  </div>
-                  <div class="offer-brand-row">
-                    ${brandBadge}
-                    ${specsBadge}
-                    ${refBadge}
-                  </div>
-                  <span class="offer-title">${esc(o.product_title)}</span>
-                </div>
-                <span class="offer-price mono">${fmtEurExact(o.price_ht)} HT<span class="offer-ext" aria-hidden="true">↗</span></span>
-              </a>
-            `;
-            })
-            .join("");
-
-          const tierBrands = Array.isArray(tier.brands) ? tier.brands : [];
-          const brandsStripHtml =
-            !isFallbackTier && tierBrands.length > 0
-              ? `
-                <div class="tier-brands-strip tech-only">
-                  <span class="tier-brands-label">Marques :</span>
-                  <div class="tier-brands-list">
-                    ${tierBrands
-                      .map((b) =>
-                        b.known
-                          ? `<span class="offer-brand-badge known">${esc(b.name)}${b.count > 1 ? ` <small>×${b.count}</small>` : ""}</span>`
-                          : `<span class="offer-brand-badge unknown" title="Marque non reconnue ou non précisée — vérifier l'annonce">⚠ ${esc(b.name)}${b.count > 1 ? ` <small>×${b.count}</small>` : ""}</span>`
-                      )
-                      .join("")}
-                  </div>
-                </div>
-              `
-              : "";
-
-          const footHtml = isFallbackTier
-            ? `
-              <div class="tier-history-note tech-only">
-                Dernier médian enregistré le <strong>${esc(formatDayFr(tier.recorded_day))}</strong> (${tier.supplier_count} fourn. · HT ${rangeTxt})
-              </div>
-            `
-            : `
-              <div class="tier-foot tech-only">
-                <span>
-                  <strong>${tier.supplier_count}</strong> fourn. (${tier.offer_count} offre${tier.offer_count > 1 ? "s" : ""}) · HT ${rangeTxt}
-                </span>
-                <button type="button" class="offers-toggle" data-toggle-tier="${esc(tier.quality_tier)}">
-                  ${isOpen ? "Masquer ▲" : "Détails ▼"}
-                </button>
-              </div>
-              <div class="offers-list tech-only ${isOpen ? "open" : ""}" id="offers-${esc(tier.quality_tier)}">
-                ${offersHtml}
-              </div>
-            `;
-
           const trend = tier.price_trend;
           let trendHtml = "";
           if (trend && trend.baseline_ht > 0) {
             const sign = trend.delta_pct > 0 ? "+" : "";
             const pctStr = `${sign}${Number(trend.delta_pct).toFixed(0)} %`;
             if (trend.direction === "down") {
-              trendHtml = `<span class="price-trend-badge down tech-only" title="Baisse par rapport au ${esc(formatDayFr(trend.baseline_day))} (${fmtEurExact(trend.baseline_ht)} HT)">▼ ${pctStr} (30 j)</span>`;
+              trendHtml = `<span class="price-trend-badge down tech-only" title="Baisse par rapport au ${esc(formatDayFr(trend.baseline_day))} (${fmtEurExact(trend.baseline_ht)} HT)">▼ ${pctStr}</span>`;
             } else if (trend.direction === "up") {
-              trendHtml = `<span class="price-trend-badge up tech-only" title="Hausse par rapport au ${esc(formatDayFr(trend.baseline_day))} (${fmtEurExact(trend.baseline_ht)} HT) — vérifiez votre marge">▲ ${pctStr} (30 j) · Attention</span>`;
-            } else {
-              trendHtml = `<span class="price-trend-badge flat tech-only" title="Prix stable depuis le ${esc(formatDayFr(trend.baseline_day))} (${fmtEurExact(trend.baseline_ht)} HT)">● Stable (30 j)</span>`;
+              trendHtml = `<span class="price-trend-badge up tech-only" title="Hausse par rapport au ${esc(formatDayFr(trend.baseline_day))} (${fmtEurExact(trend.baseline_ht)} HT)">▲ ${pctStr}</span>`;
             }
           }
 
           const netMargin =
             tier.net_margin_ttc !== undefined ? Number(tier.net_margin_ttc) : Number(tier.margin_ttc);
           const netPct = tier.net_margin_pct !== undefined ? Number(tier.net_margin_pct) : 0;
-          const shipTtc = Number(tier.shipping_ttc || 0);
-          const savEur = Number(tier.warranty_reserve_eur || 0);
-          const savPct = Number(tier.warranty_reserve_pct || 0);
           const netCls = netMargin < 0 ? "neg-margin" : netMargin < 15 ? "low-margin" : "";
           const netWarn = netMargin < 15 ? " ⚠" : "";
-          const netMarginHtml = `
-            <div class="net-margin-bar tech-only ${netCls}" title="Marge nette réelle après déduction du port TTC et de la provision casse/SAV">
-              <div class="net-margin-left">
-                <span class="net-margin-title">Marge nette réelle${netWarn}</span>
-                <span class="net-margin-breakdown">Port −${fmtEurExact(shipTtc)} · SAV (${savPct}%) −${fmtEurExact(savEur)}</span>
-              </div>
-              <span class="net-margin-val mono">${netMargin >= 0 ? "+" : ""}${fmtEurExact(netMargin)} (${netPct.toFixed(0)} %)</span>
-            </div>
-          `;
 
           const inCart = state.cart.some(
             (c) => c.query_key === state.currentQueryKey && c.quality_tier === tier.quality_tier
           );
 
+          const offerCount = Number(tier.offer_count || (tier.offers || []).length || 0);
+          const supCount = Number(tier.supplier_count || 0);
+
+          const priceDisplayHtml = isEditingPrice
+            ? `<input type="number" class="tier-price-inline-input" data-tier-price-input="${esc(tier.quality_tier)}" value="${Number(tier.client_price_ttc)}" min="0" step="1" aria-label="Prix client TTC" />`
+            : `<div class="client-price-val mono">${fmtEur(tier.client_price_ttc)}</div>`;
+
           return `
-            <article class="tier-card ${isRecommended ? "tier-recommended" : ""}">
+            <article class="tier-card ${isRecommended ? "tier-recommended" : ""} ${isSelected ? "is-selected" : ""}" data-select-tier="${esc(tier.quality_tier)}">
               <div class="tier-head">
-                <div>
+                <div style="min-width:0;">
                   <h2 class="tier-title">${esc(tier.label)}</h2>
-                  <p class="tier-desc">${esc(tier.description)}</p>
+                  <p class="tier-desc" title="${esc(tier.description)}">${esc(tier.description)}</p>
                 </div>
                 <div class="tier-head-badges">
                   <span class="pill ${badgeClass}">${esc(tier.badge)}</span>
@@ -626,77 +973,120 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
                 </div>
               </div>
 
-              <div class="client-price-box ${changed && !fromCache ? "price-updated" : ""}">
-                <div class="client-price-val mono">${fmtEur(tier.client_price_ttc)}</div>
-                <div class="client-price-meta">
-                  <div class="client-price-label">Prix client TTC</div>
-                  <div class="client-price-sub">${isFallbackTier ? "Tarif historique indicatif" : "Pose comprise"}</div>
+              <div class="tier-hero-band ${changed && !fromCache ? "price-updated" : ""}">
+                <div class="tier-price-block">
+                  <div class="tier-price-row">
+                    ${priceDisplayHtml}
+                    <div class="tier-price-edit-tools tech-only">
+                      <button type="button" class="tier-nudge-btn" data-tier-nudge="${esc(tier.quality_tier)}" data-delta="-5" title="Baisser de 5 €">−5</button>
+                      <button type="button" class="tier-nudge-btn" data-tier-edit="${esc(tier.quality_tier)}" title="Saisir un prix personnalisé">✎</button>
+                      <button type="button" class="tier-nudge-btn" data-tier-nudge="${esc(tier.quality_tier)}" data-delta="5" title="Augmenter de 5 €">+5</button>
+                      ${tier._manual_override ? `<button type="button" class="tier-nudge-btn" data-tier-reset="${esc(tier.quality_tier)}" title="Rétablir le prix calculé (${fmtEur(tier._auto_client_price_ttc)})">↺</button>` : ""}
+                    </div>
+                  </div>
+                  <div class="tier-price-subrow">
+                    <span class="client-price-label">${isFallbackTier ? "Historique TTC" : "TTC posé"}</span>
+                    ${tier._manual_override ? `<span class="tier-manual-tag tech-only">Modifié</span>` : ""}
+                  </div>
+                </div>
+                <div class="tier-quick-stats tech-only">
+                  <span class="tier-net-pill ${netCls} mono" title="Marge nette réelle après port TTC et provision SAV">
+                    ${netMargin >= 0 ? "+" : ""}${fmtEurExact(netMargin)} · ${netPct.toFixed(0)} %${netWarn}
+                  </span>
+                  <span class="tier-ht-sub mono">Méd. ${fmtEurExact(tier.median_supplier_ht)} HT</span>
                 </div>
               </div>
 
-              <div class="tier-margin-line tech-only ${netCls}" title="Marge nette réelle après port et provision SAV">
-                <span>Marge nette${netWarn}</span>
-                <strong class="mono">${netMargin >= 0 ? "+" : ""}${fmtEurExact(netMargin)} · ${netPct.toFixed(0)} %</strong>
+              <div class="tier-card-foot">
+                <button type="button" class="tier-inspect-btn tech-only" data-inspect-tier="${esc(tier.quality_tier)}">
+                  <span class="kbd-num">${idx + 1}</span>
+                  <span>${offerCount} offre${offerCount > 1 ? "s" : ""} · ${supCount} fourn.</span>
+                  <span class="tier-inspect-label" style="margin-left:auto;">${isSelected ? "Affiché ✓" : "Voir offres →"}</span>
+                </button>
+                <button type="button" class="btn btn-sm tier-add-cart-btn ${inCart ? "in-cart" : ""}" data-add-cart="${esc(tier.quality_tier)}">
+                  ${inCart ? "✓ Devis" : "+ Devis"}
+                </button>
               </div>
-
-              <button type="button" class="btn btn-sm tier-add-cart-btn ${inCart ? "in-cart" : ""}" data-add-cart="${esc(tier.quality_tier)}">
-                ${inCart ? "✓ Dans le devis" : "+ Ajouter au devis"}
-              </button>
-
-              <details class="tech-details tech-only" ${state.techDetailsOpen || isOpen ? "open" : ""}>
-                <summary>Détails technicien</summary>
-                <div class="tech-metrics">
-                  <div class="metric-cell">
-                    <span class="metric-k">Médian HT</span>
-                    <span class="metric-v mono">${fmtEurExact(tier.median_supplier_ht)}</span>
-                  </div>
-                  <div class="metric-cell">
-                    <span class="metric-k">Achat TTC</span>
-                    <span class="metric-v mono">${fmtEurExact(tier.cost_ttc)}</span>
-                  </div>
-                  <div class="metric-cell">
-                    <span class="metric-k">Marge brute</span>
-                    <span class="metric-v mono margin">+${fmtEurExact(tier.margin_ttc)}</span>
-                  </div>
-                </div>
-                ${netMarginHtml}
-                ${brandsStripHtml}
-                ${footHtml}
-              </details>
             </article>
           `;
         })
         .join("")}
     </div>
+    <section id="tierInspector" class="tier-inspector tech-only" aria-label="Détail des offres fournisseurs"></section>
   `;
 
   $("#resultsContainer").innerHTML = html;
 
-  $$("[data-toggle-tier]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const key = btn.dataset.toggleTier;
-      const list = document.getElementById(`offers-${key}`);
-      const open = list.classList.toggle("open");
-      if (open) state.openTierDrawers.add(key);
-      else state.openTierDrawers.delete(key);
-      btn.textContent = open ? "Masquer ▲" : "Détails ▼";
+  $$("#resultsContainer .tier-card[data-select-tier]").forEach((card) => {
+    card.addEventListener("click", (e) => {
+      if (e.target.closest("[data-add-cart], .tier-price-edit-tools, [data-tier-price-input]")) return;
+      if (document.body.classList.contains("client-mode")) return;
+      selectInspectorTier(card.dataset.selectTier, { showAll: false });
     });
   });
 
   $$("[data-add-cart]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
       addTierToCart(btn.dataset.addCart);
     });
   });
 
-  $$(".tech-details").forEach((d) => {
-    d.addEventListener("toggle", () => {
-      state.techDetailsOpen = d.open;
-      $$(".tech-details").forEach((o) => {
-        if (o !== d && o.open !== d.open) o.open = d.open;
-      });
+  $$("[data-tier-nudge]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const key = btn.dataset.tierNudge;
+      const delta = Number(btn.dataset.delta || 0);
+      const t = state.currentTiers.find((x) => x.quality_tier === key);
+      if (t) overrideTierPrice(key, Number(t.client_price_ttc || 0) + delta);
     });
   });
+
+  $$("[data-tier-reset]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const key = btn.dataset.tierReset;
+      const t = state.currentTiers.find((x) => x.quality_tier === key);
+      if (t && t._auto_client_price_ttc !== undefined) {
+        overrideTierPrice(key, t._auto_client_price_ttc);
+      }
+    });
+  });
+
+  $$("[data-tier-edit]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.editingTierPriceKey = btn.dataset.tierEdit;
+      renderTiers(state.currentTiers, { fromCache: true, fromHistoryFallback: state.fromHistoryFallback });
+      const inp = $(`[data-tier-price-input="${state.editingTierPriceKey}"]`);
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    });
+  });
+
+  $$("[data-tier-price-input]").forEach((inp) => {
+    const key = inp.dataset.tierPriceInput;
+    inp.addEventListener("click", (e) => e.stopPropagation());
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        overrideTierPrice(key, inp.value);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        state.editingTierPriceKey = null;
+        renderTiers(state.currentTiers, { fromCache: true, fromHistoryFallback: state.fromHistoryFallback });
+      }
+    });
+    inp.addEventListener("blur", () => {
+      if (state.editingTierPriceKey === key) {
+        overrideTierPrice(key, inp.value);
+      }
+    });
+  });
+
+  renderTierInspector(tiers, { fromHistoryFallback });
 }
 
 function isOriginalQualityTier(itemOrTier) {
@@ -748,6 +1138,12 @@ function loadCartFromStorage() {
     if (typeof parsed.bundleDiscount === "number" && parsed.bundleDiscount >= 0) {
       state.cartBundleDiscount = parsed.bundleDiscount;
     }
+    if (typeof parsed.manualDiscount === "number" && parsed.manualDiscount >= 0) {
+      state.cartManualDiscount = parsed.manualDiscount;
+    }
+    if (typeof parsed.clientName === "string") state.cartClientName = parsed.clientName;
+    if (typeof parsed.clientPhone === "string") state.cartClientPhone = parsed.clientPhone;
+    if (typeof parsed.note === "string") state.cartNote = parsed.note;
   } catch {
     state.cart = [];
   }
@@ -761,6 +1157,10 @@ function saveCartToStorage() {
         items: state.cart,
         bundleEnabled: state.cartBundleEnabled,
         bundleDiscount: state.cartBundleDiscount,
+        manualDiscount: state.cartManualDiscount,
+        clientName: state.cartClientName,
+        clientPhone: state.cartClientPhone,
+        note: state.cartNote,
       })
     );
   } catch {
@@ -790,6 +1190,7 @@ function addTierToCart(qualityTier) {
     quality_tier: tier.quality_tier,
     quality_label: tier.short_label || tier.label,
     client_price_ttc: Number(tier.client_price_ttc || 0),
+    original_price_ttc: Number(tier._auto_client_price_ttc ?? tier.client_price_ttc ?? 0),
     cost_ttc: Number(tier.cost_ttc || 0),
     shipping_ttc: Number(tier.shipping_ttc || 0),
     warranty_reserve_eur: Number(tier.warranty_reserve_eur || 0),
@@ -820,6 +1221,38 @@ function addTierToCart(qualityTier) {
   }
 }
 
+function addCustomCartLine({ title, model = "", qualityTier = "custom", qualityLabel = "Prestation atelier", priceTtc = 0 }) {
+  const cleanTitle = String(title || "").trim();
+  const cleanModel = String(model || "").trim() || state.currentDeviceModel || "";
+  const cleanPrice = Math.max(0, Math.round((Number(priceTtc) || 0) * 100) / 100);
+  if (!cleanTitle) {
+    toast("Saisissez un libellé pour la prestation", "err");
+    return;
+  }
+  const item = {
+    id: `custom::${Date.now()}::${Math.random().toString(36).slice(2, 6)}`,
+    query_key: `custom:${Date.now()}:${cleanTitle}`,
+    part_label: cleanTitle,
+    device_model: cleanModel,
+    quality_tier: qualityTier || "custom",
+    quality_label: qualityLabel || "Prestation atelier",
+    client_price_ttc: cleanPrice,
+    original_price_ttc: cleanPrice,
+    cost_ttc: 0,
+    shipping_ttc: 0,
+    warranty_reserve_eur: 0,
+    median_ht: 0,
+    is_custom: true,
+  };
+  state.cart.push(item);
+  state.cartForceOpen = true;
+  state.cartExpanded = true;
+  saveCartToStorage();
+  renderRepairCart();
+  pulseRepairCartDock();
+  toast(`Ligne ajoutée au devis : ${cleanTitle} (${fmtEur(cleanPrice)})`, "ok");
+}
+
 function removeCartItem(index) {
   if (index < 0 || index >= state.cart.length) return;
   state.cart.splice(index, 1);
@@ -835,6 +1268,9 @@ function removeCartItem(index) {
 
 function clearCart() {
   state.cart = [];
+  state.cartManualDiscount = 0;
+  state.cartForceOpen = false;
+  if ($("#cartManualDiscount")) $("#cartManualDiscount").value = "0";
   saveCartToStorage();
   renderRepairCart();
   if (state.currentTiers.length) {
@@ -849,9 +1285,14 @@ function computeCartSummary() {
   const count = state.cart.length;
   const subtotalTtc = state.cart.reduce((s, it) => s + Number(it.client_price_ttc || 0), 0);
   const perExtra = state.cartBundleEnabled ? Math.max(0, Number(state.cartBundleDiscount || 0)) : 0;
-  const rawDiscount = count >= 2 ? perExtra * (count - 1) : 0;
-  const bundleDiscount = Math.min(rawDiscount, Math.max(0, subtotalTtc - 10));
-  const totalTtc = Math.max(0, Math.round((subtotalTtc - bundleDiscount) * 100) / 100);
+  const rawBundle = count >= 2 ? perExtra * (count - 1) : 0;
+  const bundleDiscount = Math.min(rawBundle, Math.max(0, subtotalTtc - 10));
+  const manualDiscount = Math.min(
+    Math.max(0, Number(state.cartManualDiscount || 0)),
+    Math.max(0, subtotalTtc - bundleDiscount)
+  );
+  const totalDiscount = Math.round((bundleDiscount + manualDiscount) * 100) / 100;
+  const totalTtc = Math.max(0, Math.round((subtotalTtc - totalDiscount) * 100) / 100);
 
   const totalCostTtc = state.cart.reduce((s, it) => s + Number(it.cost_ttc || 0), 0);
   const totalSav = state.cart.reduce((s, it) => s + Number(it.warranty_reserve_eur || 0), 0);
@@ -864,6 +1305,8 @@ function computeCartSummary() {
     count,
     subtotalTtc,
     bundleDiscount,
+    manualDiscount,
+    totalDiscount,
     totalTtc,
     totalCostTtc,
     sharedShipping,
@@ -873,31 +1316,18 @@ function computeCartSummary() {
   };
 }
 
-function renderRepairCart() {
-  const panel = $("#repairCartPanel");
-  if (!panel) return;
-  if (!state.cart.length) {
-    panel.style.display = "none";
-    document.body.classList.remove("has-cart-dock");
-    setCartExpanded(false);
-    renderPrintQuoteSheet();
-    return;
-  }
-
-  panel.style.display = "flex";
-  document.body.classList.toggle("has-cart-dock", state.activeTab === "search");
-  setCartExpanded(state.cartExpanded);
-
+function updateCartTotalsAndDock() {
   const sum = computeCartSummary();
-  $("#cartCountPill").textContent = `${sum.count} pièce${sum.count > 1 ? "s" : ""}`;
+  const countPill = $("#cartCountPill");
+  if (countPill) countPill.textContent = `${sum.count} pièce${sum.count > 1 ? "s" : ""}`;
 
   const dockTotal = $("#cartDockTotal");
   if (dockTotal) dockTotal.textContent = `${fmtEur(sum.totalTtc)} TTC`;
 
   const dockDisc = $("#cartDockDiscount");
   if (dockDisc) {
-    if (sum.bundleDiscount > 0) {
-      dockDisc.textContent = `Remise −${fmtEur(sum.bundleDiscount)}`;
+    if (sum.totalDiscount > 0) {
+      dockDisc.textContent = `Remise −${fmtEur(sum.totalDiscount)}`;
       dockDisc.style.display = "inline-flex";
     } else {
       dockDisc.style.display = "none";
@@ -909,51 +1339,176 @@ function renderRepairCart() {
   if (dockMargin) {
     dockMargin.className = `pill ${netPillClass} tech-only`;
     dockMargin.textContent = `Marge ${sum.netMarginTtc >= 0 ? "+" : ""}${fmtEurExact(sum.netMarginTtc)}`;
-    dockMargin.style.display = "inline-flex";
+    dockMargin.style.display = sum.count > 0 ? "inline-flex" : "none";
   }
+
+  const totalsEl = $("#repairCartTotals");
+  if (totalsEl) {
+    const discParts = [];
+    if (sum.bundleDiscount > 0) discParts.push(`Pack −${fmtEur(sum.bundleDiscount)}`);
+    if (sum.manualDiscount > 0) discParts.push(`Libre −${fmtEur(sum.manualDiscount)}`);
+    totalsEl.innerHTML = `
+      <div class="cart-totals-left">
+        ${sum.totalDiscount > 0 ? `<span>Sous-total : <strong class="mono">${fmtEur(sum.subtotalTtc)}</strong></span><span class="pill pill-green">Remise : ${esc(discParts.join(" · "))}</span>` : ""}
+        <span class="tech-only">Achat pièces TTC : <strong class="mono">${fmtEurExact(sum.totalCostTtc)}</strong> (Port ${fmtEurExact(sum.sharedShipping)} · SAV ${fmtEurExact(sum.totalSav)})</span>
+        <span class="pill ${netPillClass} tech-only">Marge nette réelle : ${sum.netMarginTtc >= 0 ? "+" : ""}${fmtEurExact(sum.netMarginTtc)} (${sum.netMarginPct.toFixed(0)} %)</span>
+      </div>
+      <div class="cart-totals-right">
+        <span style="font-size:12px; font-weight:700; color:var(--ink-500); text-transform:uppercase;">Total Client TTC (pose comprise)</span>
+        <span class="cart-grand-total mono">${fmtEur(sum.totalTtc)}</span>
+      </div>
+    `;
+  }
+
+  const hasItems = state.cart.length > 0;
+  if ($("#copyCartQuoteBtn")) $("#copyCartQuoteBtn").disabled = !hasItems;
+  if ($("#whatsappCartBtn")) $("#whatsappCartBtn").disabled = !hasItems;
+  if ($("#printCartBtn")) $("#printCartBtn").disabled = !hasItems && !state.currentTiers.length;
+
+  renderPrintQuoteSheet();
+}
+
+function renderRepairCart() {
+  const panel = $("#repairCartPanel");
+  if (!panel) return;
+  if (!state.cart.length && !state.cartForceOpen) {
+    panel.style.display = "none";
+    document.body.classList.remove("has-cart-dock");
+    setCartExpanded(false);
+    renderPrintQuoteSheet();
+    return;
+  }
+
+  panel.style.display = "flex";
+  document.body.classList.toggle("has-cart-dock", state.activeTab === "search");
+  setCartExpanded(state.cartExpanded);
 
   const toggleEl = $("#cartBundleToggle");
   const amtEl = $("#cartBundleAmount");
+  const manEl = $("#cartManualDiscount");
+  const nameEl = $("#cartClientName");
+  const phoneEl = $("#cartClientPhone");
+  const noteEl = $("#cartNoteInput");
   if (toggleEl) toggleEl.checked = state.cartBundleEnabled;
   if (amtEl && document.activeElement !== amtEl) amtEl.value = String(state.cartBundleDiscount);
+  if (manEl && document.activeElement !== manEl) manEl.value = String(state.cartManualDiscount || 0);
+  if (nameEl && document.activeElement !== nameEl) nameEl.value = state.cartClientName || "";
+  if (phoneEl && document.activeElement !== phoneEl) phoneEl.value = state.cartClientPhone || "";
+  if (noteEl && document.activeElement !== noteEl) noteEl.value = state.cartNote || "";
 
-  $("#repairCartItems").innerHTML = state.cart
-    .map(
-      (it, idx) => `
-      <div class="cart-item-row">
-        <div class="cart-item-info">
-          <div class="cart-item-title">${esc(it.part_label)} — ${esc(it.device_model.toUpperCase())}</div>
-          <div class="cart-item-sub">
-            ${esc(it.quality_label)}
-            <span class="tech-only"> · Médian HT ${fmtEurExact(it.median_ht)} · Achat TTC ${fmtEurExact(it.cost_ttc)}</span>
-          </div>
-        </div>
-        <div class="cart-item-right">
-          <span class="cart-item-price mono">${fmtEur(it.client_price_ttc)}</span>
-          <button type="button" class="cart-remove-btn" data-remove-cart="${idx}" title="Retirer cette pièce">×</button>
-        </div>
-      </div>
-    `
-    )
-    .join("");
+  const itemsEl = $("#repairCartItems");
+  if (itemsEl) {
+    if (!state.cart.length) {
+      itemsEl.innerHTML = `<div class="cart-empty-hint">Aucune pièce dans le devis pour l'instant — ajoutez une prestation libre ci-dessous ou cliquez sur <strong>+ Devis</strong> depuis une recherche.</div>`;
+    } else {
+      itemsEl.innerHTML = state.cart
+        .map((it, idx) => {
+          const isOrig = isOriginalQualityTier(it);
+          const origPrice = it.original_price_ttc !== undefined ? Number(it.original_price_ttc) : Number(it.client_price_ttc || 0);
+          const priceModified = Math.abs(Number(it.client_price_ttc || 0) - origPrice) > 0.005;
+          const lineMargin = Math.round((Number(it.client_price_ttc || 0) - Number(it.cost_ttc || 0)) * 100) / 100;
+          return `
+            <div class="cart-item-row" data-cart-row="${idx}">
+              <div class="cart-item-info">
+                <div class="cart-item-edit-fields">
+                  <input type="text" class="cart-inline-input" data-cart-field="part_label" data-cart-idx="${idx}" value="${esc(it.part_label || "")}" placeholder="Prestation" aria-label="Prestation" />
+                  <input type="text" class="cart-inline-input" data-cart-field="device_model" data-cart-idx="${idx}" value="${esc(String(it.device_model || "").toUpperCase())}" placeholder="Appareil" aria-label="Appareil" />
+                  <input type="text" class="cart-inline-input is-sub" data-cart-field="quality_label" data-cart-idx="${idx}" value="${esc(it.quality_label || "")}" placeholder="Qualité / détail" aria-label="Qualité" />
+                  <button type="button" class="cart-warranty-toggle ${isOrig ? "is-original" : ""}" data-toggle-warranty="${idx}" title="Cliquer pour basculer la garantie atelier (Origine vs Compatible)">
+                    ${isOrig ? "✓ Origine (garanti)" : "Compatible"}
+                  </button>
+                </div>
+                <div class="cart-item-sub tech-only" data-cart-sub="${idx}">
+                  ${it.is_custom ? "Ligne libre atelier" : `Médian HT ${fmtEurExact(it.median_ht)} · Achat TTC ${fmtEurExact(it.cost_ttc)}`}
+                  · Marge ligne <strong class="mono">${lineMargin >= 0 ? "+" : ""}${fmtEurExact(lineMargin)}</strong>
+                </div>
+              </div>
+              <div class="cart-item-right">
+                <div class="cart-price-stepper">
+                  <button type="button" class="cart-step-btn" data-cart-step="${idx}" data-delta="-5" title="−5 €">−5</button>
+                  <input type="number" class="cart-price-input mono" data-cart-price="${idx}" value="${Number(it.client_price_ttc || 0)}" min="0" step="1" aria-label="Prix TTC" />
+                  <button type="button" class="cart-step-btn" data-cart-step="${idx}" data-delta="5" title="+5 €">+5</button>
+                  ${priceModified ? `<button type="button" class="cart-reset-price-btn" data-cart-reset-price="${idx}" title="Rétablir ${fmtEur(origPrice)}">↺</button>` : ""}
+                </div>
+                <button type="button" class="cart-remove-btn" data-remove-cart="${idx}" title="Retirer cette pièce">×</button>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+  }
 
-  $("#repairCartTotals").innerHTML = `
-    <div class="cart-totals-left">
-      ${sum.bundleDiscount > 0 ? `<span>Sous-total : <strong class="mono">${fmtEur(sum.subtotalTtc)}</strong></span><span class="pill pill-green">Remise pack : −${fmtEur(sum.bundleDiscount)}</span>` : ""}
-      <span class="tech-only">Achat pièces TTC : <strong class="mono">${fmtEurExact(sum.totalCostTtc)}</strong> (Port ${fmtEurExact(sum.sharedShipping)} · SAV ${fmtEurExact(sum.totalSav)})</span>
-      <span class="pill ${netPillClass} tech-only">Marge nette réelle : ${sum.netMarginTtc >= 0 ? "+" : ""}${fmtEurExact(sum.netMarginTtc)} (${sum.netMarginPct.toFixed(0)} %)</span>
-    </div>
-    <div class="cart-totals-right">
-      <span style="font-size:12px; font-weight:700; color:var(--ink-500); text-transform:uppercase;">Total Client TTC (pose comprise)</span>
-      <span class="cart-grand-total mono">${fmtEur(sum.totalTtc)}</span>
-    </div>
-  `;
+  $$("[data-cart-field]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const idx = Number(inp.dataset.cartIdx);
+      const field = inp.dataset.cartField;
+      if (!state.cart[idx] || !field) return;
+      state.cart[idx][field] = inp.value;
+      saveCartToStorage();
+      renderPrintQuoteSheet();
+    });
+  });
+
+  $$("[data-toggle-warranty]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.toggleWarranty);
+      const item = state.cart[idx];
+      if (!item) return;
+      item.quality_tier = isOriginalQualityTier(item) ? "compatible" : "original";
+      saveCartToStorage();
+      renderRepairCart();
+    });
+  });
+
+  $$("[data-cart-step]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.cartStep);
+      const delta = Number(btn.dataset.delta || 0);
+      const item = state.cart[idx];
+      if (!item) return;
+      item.client_price_ttc = Math.max(0, Math.round((Number(item.client_price_ttc || 0) + delta) * 100) / 100);
+      saveCartToStorage();
+      renderRepairCart();
+    });
+  });
+
+  $$("[data-cart-price]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const idx = Number(inp.dataset.cartPrice);
+      const item = state.cart[idx];
+      if (!item) return;
+      const v = parseFloat(inp.value);
+      item.client_price_ttc = Number.isNaN(v) || v < 0 ? 0 : Math.round(v * 100) / 100;
+      const lineMargin = Math.round((item.client_price_ttc - Number(item.cost_ttc || 0)) * 100) / 100;
+      const subEl = $(`[data-cart-sub="${idx}"]`);
+      if (subEl) {
+        subEl.innerHTML = `${item.is_custom ? "Ligne libre atelier" : `Médian HT ${fmtEurExact(item.median_ht)} · Achat TTC ${fmtEurExact(item.cost_ttc)}`} · Marge ligne <strong class="mono">${lineMargin >= 0 ? "+" : ""}${fmtEurExact(lineMargin)}</strong>`;
+      }
+      saveCartToStorage();
+      updateCartTotalsAndDock();
+    });
+    inp.addEventListener("blur", () => {
+      renderRepairCart();
+    });
+  });
+
+  $$("[data-cart-reset-price]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.cartResetPrice);
+      const item = state.cart[idx];
+      if (!item || item.original_price_ttc === undefined) return;
+      item.client_price_ttc = Number(item.original_price_ttc);
+      saveCartToStorage();
+      renderRepairCart();
+    });
+  });
 
   $$("[data-remove-cart]").forEach((btn) => {
     btn.addEventListener("click", () => removeCartItem(Number(btn.dataset.removeCart)));
   });
 
-  renderPrintQuoteSheet();
+  updateCartTotalsAndDock();
 }
 
 function buildCartQuoteText() {
@@ -966,16 +1521,28 @@ function buildCartQuoteText() {
   const lines = [
     headerTitle,
     "",
-    ...state.cart.map(
-      (it) => `• ${it.part_label} ${it.device_model.toUpperCase()} (${it.quality_label}) : ${fmtEur(it.client_price_ttc)} TTC`
-    ),
+    ...state.cart.map((it) => {
+      const modelTxt = String(it.device_model || "").trim().toUpperCase();
+      const modelPart = modelTxt ? ` ${modelTxt}` : "";
+      const qualTxt = String(it.quality_label || "").trim();
+      const qualPart = qualTxt ? ` (${qualTxt})` : "";
+      return `• ${it.part_label}${modelPart}${qualPart} : ${fmtEur(it.client_price_ttc)} TTC`;
+    }),
     "",
   ];
-  if (sum.bundleDiscount > 0) {
+  if (sum.totalDiscount > 0) {
     lines.push(`Sous-total : ${fmtEur(sum.subtotalTtc)} TTC`);
-    lines.push(`Remise pack multi-pièces : -${fmtEur(sum.bundleDiscount)} TTC`);
+    if (sum.bundleDiscount > 0) {
+      lines.push(`Remise pack multi-pièces : -${fmtEur(sum.bundleDiscount)} TTC`);
+    }
+    if (sum.manualDiscount > 0) {
+      lines.push(`Remise commerciale : -${fmtEur(sum.manualDiscount)} TTC`);
+    }
   }
   lines.push(`TOTAL CLIENT TTC (pose comprise) : ${fmtEur(sum.totalTtc)}`);
+  if (state.cartNote && state.cartNote.trim()) {
+    lines.push(`Note : ${state.cartNote.trim()}`);
+  }
   lines.push("");
   lines.push(buildWarrantyNoticeText(state.cart));
   lines.push("47 Rue du Maréchal Foch, 78250 Meulan-en-Yvelines · 01 86 10 14 83");
@@ -1041,7 +1608,7 @@ function renderPrintQuoteSheet() {
         return `
           <tr>
             <td>
-              <div class="pq-item-title">${esc(it.part_label)} — ${esc(String(it.device_model || "").toUpperCase())}</div>
+              <div class="pq-item-title">${esc(it.part_label)}${it.device_model ? ` — ${esc(String(it.device_model).toUpperCase())}` : ""}</div>
               <div class="pq-item-sub">Pose et main-d'œuvre atelier comprises</div>
             </td>
             <td>${esc(it.quality_label)}</td>
@@ -1055,8 +1622,9 @@ function renderPrintQuoteSheet() {
     totalsHtml = `
       <div class="pq-totals-wrap">
         <div class="pq-totals-box">
-          ${sum.bundleDiscount > 0 ? `<div class="pq-total-row"><span>Sous-total TTC</span><span>${fmtEurExact(sum.subtotalTtc)}</span></div>` : ""}
+          ${sum.totalDiscount > 0 ? `<div class="pq-total-row"><span>Sous-total TTC</span><span>${fmtEurExact(sum.subtotalTtc)}</span></div>` : ""}
           ${sum.bundleDiscount > 0 ? `<div class="pq-total-row is-discount"><span>Remise pack multi-pièces</span><span>−${fmtEurExact(sum.bundleDiscount)}</span></div>` : ""}
+          ${sum.manualDiscount > 0 ? `<div class="pq-total-row is-discount"><span>Remise commerciale</span><span>−${fmtEurExact(sum.manualDiscount)}</span></div>` : ""}
           <div class="pq-total-row"><span>Total HT</span><span>${fmtEurExact(totalHt)}</span></div>
           <div class="pq-total-row"><span>TVA (${tvaRate} %)</span><span>${fmtEurExact(tvaAmount)}</span></div>
           <div class="pq-grand-total"><span>TOTAL NET À PAYER TTC</span><span>${fmtEurExact(totalTtc)}</span></div>
@@ -1138,8 +1706,8 @@ function renderPrintQuoteSheet() {
         </div>
         <div class="pq-info-box">
           <div class="pq-box-label">Client</div>
-          <div class="pq-client-line">Nom / Prénom :</div>
-          <div class="pq-client-line">Téléphone :</div>
+          <div class="pq-client-line">Nom / Prénom : ${state.cartClientName ? `<strong>${esc(state.cartClientName)}</strong>` : ""}</div>
+          <div class="pq-client-line">Téléphone : ${state.cartClientPhone ? `<strong>${esc(state.cartClientPhone)}</strong>` : ""}</div>
         </div>
       </div>
 
@@ -1165,6 +1733,7 @@ function renderPrintQuoteSheet() {
         <strong>Garantie atelier Station M : uniquement applicable en cas de remplacement par une pièce d'origine (Service Pack / Origine constructeur).</strong>
         <br />
         ${esc(warrantyNotice)}
+        ${state.cartNote && state.cartNote.trim() ? `<br /><strong>Note atelier :</strong> ${esc(state.cartNote.trim())}` : ""}
         <br />
         <em>Sous réserve de disponibilité pièce et de diagnostic complet à l'ouverture de l'appareil. Hors casse, choc ou oxydation ultérieure. Merci de sauvegarder vos données avant toute intervention.</em>
       </div>
@@ -1476,9 +2045,27 @@ function colorForSeries(qualityTier, idx) {
   return TIER_CHART_COLORS[qualityTier] || FALLBACK_CHART_PALETTE[idx % FALLBACK_CHART_PALETTE.length];
 }
 
+function setHistoryChartOpen(open) {
+  state.historyChartOpen = Boolean(open);
+  const panel = $("#priceHistoryPanel");
+  const btn = $("#toggleHistoryChartBtn");
+  if (panel) {
+    panel.classList.toggle("is-collapsed", !state.historyChartOpen);
+    panel.style.display = state.historyChartOpen ? "flex" : "none";
+  }
+  if (btn) {
+    btn.setAttribute("aria-expanded", String(state.historyChartOpen));
+    btn.classList.toggle("btn-primary", state.historyChartOpen);
+  }
+  if (state.historyChartOpen && state.lastHistoryData) {
+    renderPriceHistoryChart(state.lastHistoryData);
+  }
+}
+
 async function loadPriceHistory(queryKey) {
   const key = (queryKey || state.currentQueryKey || "").trim();
   const panel = $("#priceHistoryPanel");
+  const toggleBtn = $("#toggleHistoryChartBtn");
   if (!key || !panel) return;
 
   try {
@@ -1489,7 +2076,9 @@ async function loadPriceHistory(queryKey) {
     state.lastHistoryData = data;
     renderPriceHistoryChart(data);
   } catch {
+    panel.classList.add("is-collapsed");
     panel.style.display = "none";
+    if (toggleBtn) toggleBtn.style.display = "none";
   }
 }
 
@@ -1497,14 +2086,26 @@ function renderPriceHistoryChart(data) {
   const panel = $("#priceHistoryPanel");
   const summaryEl = $("#priceHistorySummary");
   const mount = $("#priceChartMount");
+  const toggleBtn = $("#toggleHistoryChartBtn");
   if (!panel || !summaryEl || !mount) return;
 
   if (!data || !data.series || data.series.length === 0) {
+    panel.classList.add("is-collapsed");
     panel.style.display = "none";
+    if (toggleBtn) toggleBtn.style.display = "none";
     return;
   }
 
-  panel.style.display = "flex";
+  if (toggleBtn) {
+    const ptsCount = Math.max(...data.series.map((s) => (s.points || []).length), 0);
+    toggleBtn.style.display = "inline-flex";
+    toggleBtn.textContent = ptsCount > 1 ? `Courbe prix (${ptsCount} j)` : "Courbe prix (1 relevé)";
+    toggleBtn.setAttribute("aria-expanded", String(state.historyChartOpen));
+  }
+
+  panel.classList.toggle("is-collapsed", !state.historyChartOpen);
+  panel.style.display = state.historyChartOpen ? "flex" : "none";
+  if (!state.historyChartOpen) return;
   const isClient = state.historyMetric === "client";
   const metricName = isClient ? "Prix Client TTC" : "Prix Médian HT";
   const rangeLabel = state.historyRange === "1M" ? "1 mois" : state.historyRange === "1Y" ? "1 an" : "3 mois";
@@ -1572,7 +2173,7 @@ function renderPriceHistoryChart(data) {
   }
 
   const W = 760;
-  const H = 228;
+  const H = 185;
   const padL = 58;
   const padR = 22;
   const padT = 18;
@@ -2331,6 +2932,15 @@ async function loadHistoryAndCache() {
     return;
   }
 
+  const HISTORY_CAT_TO_PART = {
+    ecran: "écran",
+    vitre_arriere: "vitre arrière",
+    batterie: "batterie",
+    camera: "module caméras",
+    connecteur: "connecteur de charge",
+    autre: "autre",
+  };
+
   historyBodyEl.innerHTML = history
     .map(
       (h) => `
@@ -2341,7 +2951,7 @@ async function loadHistoryAndCache() {
         <td class="mono"><strong>${fmtEur(h.best_client_price)}</strong></td>
         <td style="color:var(--ink-400);">${relativeTimeFr(h.searched_at)}</td>
         <td style="text-align:right;">
-          <button type="button" class="btn btn-sm btn-primary" data-rerun="${esc(h.raw_query)}">Relancer</button>
+          <button type="button" class="btn btn-sm btn-primary" data-rerun="${esc(h.raw_query)}" data-rerun-part="${esc(h.part_category || "")}" data-rerun-model="${esc(h.device_model || "")}">Relancer</button>
         </td>
       </tr>
     `
@@ -2349,7 +2959,16 @@ async function loadHistoryAndCache() {
     .join("");
 
   $$("[data-rerun]").forEach((btn) => {
-    btn.addEventListener("click", () => startSearch(btn.dataset.rerun));
+    btn.addEventListener("click", () => {
+      const partCat = btn.dataset.rerunPart || "";
+      const mappedPart = HISTORY_CAT_TO_PART[partCat];
+      if (mappedPart) setSelectedPart(mappedPart);
+      if (btn.dataset.rerunModel) {
+        $("#searchInput").value = btn.dataset.rerunModel;
+        updateClearButton();
+      }
+      startSearch(btn.dataset.rerun);
+    });
   });
 }
 
@@ -2396,6 +3015,13 @@ function setSelectedPart(partVal) {
   } else {
     wrap.classList.remove("visible");
   }
+  syncUsbPartButtons();
+}
+
+function syncUsbPartButtons() {
+  $$("#usbDeviceBanner [data-usb-part]").forEach((btn) => {
+    btn.classList.toggle("primary", btn.dataset.usbPart === segState.part);
+  });
 }
 
 function setSelectedBrand(brandVal) {
@@ -2635,6 +3261,9 @@ function wireEvents() {
   });
 
   $("#searchInput").addEventListener("input", () => {
+    if ($("#searchInput").value.trim() === "" && segState.brand) {
+      setSelectedBrand("");
+    }
     updateClearButton();
     renderAutocomplete(false);
   });
@@ -2697,9 +3326,10 @@ function wireEvents() {
 
   $("#clearSearchBtn").addEventListener("click", () => {
     $("#searchInput").value = "";
+    setSelectedBrand("");
     updateClearButton();
     $("#searchInput").focus();
-    renderAutocomplete(Boolean(segState.brand));
+    closeAutocomplete();
   });
 
   $("#forceRefreshBtn").addEventListener("click", () => {
@@ -2928,6 +3558,68 @@ function wireEvents() {
     renderRepairCart();
   });
 
+  $("#cartManualDiscount")?.addEventListener("input", (e) => {
+    const v = parseFloat(e.target.value);
+    state.cartManualDiscount = Number.isNaN(v) || v < 0 ? 0 : v;
+    saveCartToStorage();
+    updateCartTotalsAndDock();
+  });
+
+  $("#cartClientName")?.addEventListener("input", (e) => {
+    state.cartClientName = e.target.value;
+    saveCartToStorage();
+    renderPrintQuoteSheet();
+  });
+
+  $("#cartClientPhone")?.addEventListener("input", (e) => {
+    state.cartClientPhone = e.target.value;
+    saveCartToStorage();
+    renderPrintQuoteSheet();
+  });
+
+  $("#cartNoteInput")?.addEventListener("input", (e) => {
+    state.cartNote = e.target.value;
+    saveCartToStorage();
+    renderPrintQuoteSheet();
+  });
+
+  $("#cartCustomLineForm")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const sel = $("#customLineQuality");
+    const qualityTier = sel ? sel.value : "custom";
+    const qualityLabel = sel ? sel.options[sel.selectedIndex]?.textContent || "Prestation atelier" : "Prestation atelier";
+    addCustomCartLine({
+      title: $("#customLineTitle")?.value,
+      model: $("#customLineModel")?.value,
+      qualityTier,
+      qualityLabel,
+      priceTtc: $("#customLinePrice")?.value,
+    });
+    if ($("#customLineTitle")) $("#customLineTitle").value = "";
+    if ($("#customLineModel")) $("#customLineModel").value = "";
+    if ($("#customLinePrice")) $("#customLinePrice").value = "";
+    $("#customLineTitle")?.focus();
+  });
+
+  $$(".cart-quick-preset").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      addCustomCartLine({
+        title: btn.dataset.presetTitle,
+        qualityTier: btn.dataset.presetQuality || "custom",
+        qualityLabel: btn.dataset.presetLabel || "Prestation atelier",
+        priceTtc: btn.dataset.presetPrice || 0,
+      });
+    });
+  });
+
+  $("#openManualQuoteBtn")?.addEventListener("click", () => {
+    switchTab("search");
+    state.cartForceOpen = true;
+    state.cartExpanded = true;
+    renderRepairCart();
+    setTimeout(() => $("#customLineTitle")?.focus(), 40);
+  });
+
   $("#copyCartQuoteBtn")?.addEventListener("click", copyCartQuote);
   $("#whatsappCartBtn")?.addEventListener("click", openCartWhatsApp);
   $("#printCartBtn")?.addEventListener("click", printCartQuote);
@@ -3065,6 +3757,14 @@ function wireEvents() {
     setSupplierPillsOpen(!state.supplierPillsOpen);
   });
 
+  $("#toggleHistoryChartBtn")?.addEventListener("click", () => {
+    setHistoryChartOpen(!state.historyChartOpen);
+  });
+
+  $("#closeHistoryChartBtn")?.addEventListener("click", () => {
+    setHistoryChartOpen(false);
+  });
+
   $("#toggleVisualAsideBtn")?.addEventListener("click", () => {
     state.visualAsideHidden = !state.visualAsideHidden;
     const ws = $("#resultsWorkspace");
@@ -3077,7 +3777,13 @@ function wireEvents() {
   });
 
   $("#toggleCartDrawerBtn")?.addEventListener("click", () => {
-    setCartExpanded(!state.cartExpanded);
+    const next = !state.cartExpanded;
+    if (!next && state.cart.length === 0) {
+      state.cartForceOpen = false;
+      renderRepairCart();
+      return;
+    }
+    setCartExpanded(next);
   });
 
   $("#usbDetectBtn")?.addEventListener("click", () => triggerManualUsbScan());
@@ -3133,6 +3839,17 @@ function wireEvents() {
     } else if (e.key.toLowerCase() === "c") {
       e.preventDefault();
       toggleClientMode();
+    } else if (
+      ["1", "2", "3", "4"].includes(e.key) &&
+      state.activeTab === "search" &&
+      !document.body.classList.contains("client-mode") &&
+      state.currentTiers.length > 0
+    ) {
+      const idx = Number(e.key) - 1;
+      if (state.currentTiers[idx]) {
+        e.preventDefault();
+        selectInspectorTier(state.currentTiers[idx].quality_tier, { showAll: false });
+      }
     }
   });
 
@@ -3255,10 +3972,10 @@ function renderUsbBanner() {
   const actionsHtml = isExact
     ? `
       <div class="usb-banner-actions">
-        <button type="button" class="usb-quick-part-btn primary" data-usb-part="écran">Écran</button>
-        <button type="button" class="usb-quick-part-btn" data-usb-part="batterie">Batterie</button>
-        <button type="button" class="usb-quick-part-btn" data-usb-part="connecteur de charge">Connecteur</button>
-        <button type="button" class="usb-quick-part-btn" data-usb-part="vitre arrière">Vitre arrière</button>
+        <button type="button" class="usb-quick-part-btn ${segState.part === "écran" ? "primary" : ""}" data-usb-part="écran">Écran</button>
+        <button type="button" class="usb-quick-part-btn ${segState.part === "batterie" ? "primary" : ""}" data-usb-part="batterie">Batterie</button>
+        <button type="button" class="usb-quick-part-btn ${segState.part === "connecteur de charge" ? "primary" : ""}" data-usb-part="connecteur de charge">Connecteur</button>
+        <button type="button" class="usb-quick-part-btn ${segState.part === "vitre arrière" ? "primary" : ""}" data-usb-part="vitre arrière">Vitre arrière</button>
         <button type="button" class="usb-quick-part-btn gold" id="usbMultiPartBtn">⚡ Tout chiffrer (4 pièces)</button>
       </div>
     `
@@ -3551,6 +4268,7 @@ function toggleMultiPartTierInCart(partCat, qualityTier) {
     quality_tier: tier.quality_tier,
     quality_label: tier.short_label || tier.label,
     client_price_ttc: Number(tier.client_price_ttc || 0),
+    original_price_ttc: Number(tier._auto_client_price_ttc ?? tier.client_price_ttc ?? 0),
     cost_ttc: Number(tier.cost_ttc || 0),
     shipping_ttc: Number(tier.shipping_ttc || 0),
     warranty_reserve_eur: Number(tier.warranty_reserve_eur || 0),
