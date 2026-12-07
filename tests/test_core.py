@@ -483,7 +483,7 @@ class TestRepairPriceCore(unittest.TestCase):
             self.assertEqual(res_csv.status, 200)
             self.assertEqual(json.loads(res_csv.data.decode())["imported"], 1)
 
-            # Session status transitions (zero-lie live check): disconnected -> expired (403) -> active (200+price) -> disconnected
+            # Session status transitions (zero-lie live check): a refused first import leaves the supplier disconnected; accepted import connects it
             from unittest.mock import patch
             from backend.suppliers import auth
 
@@ -495,7 +495,7 @@ class TestRepairPriceCore(unittest.TestCase):
             with patch.object(
                 auth,
                 "_sync_http_get",
-                return_value=(403, "text/html", "<html>Connectez-vous pour voir les prix</html>"),
+                return_value=(401, "text/html", "<html>Connectez-vous pour voir les prix</html>"),
             ):
                 save_bad = http.request(
                     "POST",
@@ -511,7 +511,8 @@ class TestRepairPriceCore(unittest.TestCase):
             sups_bad = {
                 s["id"]: s for s in json.loads(http.request("GET", f"{base}/api/suppliers").data.decode())
             }
-            self.assertEqual(sups_bad["utopya"]["session_state"], "expired")
+            self.assertEqual(sups_bad["utopya"]["session_state"], "disconnected")
+            self.assertFalse(bad_json["saved"])
 
             with patch.object(
                 auth,
@@ -545,23 +546,13 @@ class TestRepairPriceCore(unittest.TestCase):
             server.should_exit = True
             thread.join(timeout=3.0)
 
-    def test_login_form_parser_csrf_extraction(self) -> None:
-        from backend.suppliers.auth import _extract_login_form
+    def test_direct_password_login_is_retired(self) -> None:
+        from backend.main import api_login_credentials
+        from fastapi import HTTPException
 
-        magento_form = """
-        <form action="/customer/account/loginPost/" method="post">
-          <input type="hidden" name="form_key" value="secretCsrf99" />
-          <input type="email" name="login[username]" />
-          <input type="password" name="login[password]" />
-        </form>
-        """
-        action, hidden, email_f, pass_f = _extract_login_form(
-            magento_form, "https://www.utopya.fr/customer/account/login/"
-        )
-        self.assertEqual(action, "https://www.utopya.fr/customer/account/loginPost/")
-        self.assertEqual(hidden.get("form_key"), "secretCsrf99")
-        self.assertEqual(email_f, "login[username]")
-        self.assertEqual(pass_f, "login[password]")
+        with self.assertRaises(HTTPException) as rejection:
+            asyncio.run(api_login_credentials("utopya"))
+        self.assertEqual(rejection.exception.status_code, 410)
 
     def test_new_suppliers_parsers_and_url_templates(self) -> None:
         from backend import db
@@ -1995,10 +1986,11 @@ class TestRepairPriceCore(unittest.TestCase):
         db.update_supplier_runtime("utopya", "session_active", 120, message="Session vérifiée")
         self.assertEqual(_by_id()["utopya"]["session_state"], "active")
 
-        # Every failure status maps strictly to "expired"
+        # Only affirmative authentication failures require a new sign-in.
         for err_st in ("session_expired", "auth_required", "blocked", "session_error", "timeout", "error"):
             db.update_supplier_runtime("utopya", err_st, 200, message=f"Err {err_st}")
-            self.assertEqual(_by_id()["utopya"]["session_state"], "expired")
+            expected = "expired" if err_st in ("session_expired", "auth_required") else "unverified"
+            self.assertEqual(_by_id()["utopya"]["session_state"], expected)
 
         # Mobilax with expired JWT and no refresh token must be "expired" even if last_status="session_active"
         hdr = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode().rstrip("=")
@@ -2066,13 +2058,13 @@ class TestRepairPriceCore(unittest.TestCase):
         self.assertEqual(res_fa["session_state"], "active")
         self.assertEqual(res_fa["priced_count"], 1)
 
-        # 5. Timeout -> always RED (expired) with diagnostic last_message persisted
+        # 5. A timeout preserves the session and records the verification issue.
         with patch.object(auth, "_sync_http_get", side_effect=urllib3.exceptions.TimeoutError("timed out")):
             res_to = auth._sync_verify_supplier_session(fa_sup, timeout_sec=3.0)
         self.assertFalse(res_to["active"])
-        self.assertEqual(res_to["session_state"], "expired")
+        self.assertEqual(res_to["session_state"], "unverified")
         fa_after_to = _by_id()["france_access"]
-        self.assertEqual(fa_after_to["session_state"], "expired")
+        self.assertEqual(fa_after_to["session_state"], "unverified")
         self.assertTrue(fa_after_to["last_message"])
 
         # 6. Connector guard: requires_auth supplier without cookie in live mode returns auth_required immediately
@@ -2605,7 +2597,7 @@ class TestRepairPriceCore(unittest.TestCase):
         </article>
         """
         items, auth_req = parse_melectronique_html(melec_empty, "https://m-electronique.fr")
-        self.assertTrue(auth_req)
+        self.assertFalse(auth_req)
         self.assertEqual(len(items), 1)
         self.assertIsNone(items[0].price_ht)
         self.assertEqual(items[0].sku, "8265")
@@ -2706,7 +2698,7 @@ class TestRepairPriceCore(unittest.TestCase):
         db.save_session_cookies("m_electronique", cookie_header="PHPSESSID=testmelec")
         with patch.object(auth, "_sync_http_get", return_value=(200, "text/html", melec_empty)):
             res_m_exp = auth._sync_verify_supplier_session(melec_sup)
-            self.assertEqual(res_m_exp["session_state"], "expired")
+            self.assertEqual(res_m_exp["session_state"], "unverified")
             self.assertFalse(res_m_exp["active"])
         with patch.object(auth, "_sync_http_get", return_value=(200, "text/html", melec_auth)):
             res_m_act = auth._sync_verify_supplier_session(melec_sup)

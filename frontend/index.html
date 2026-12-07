@@ -639,47 +639,15 @@
         <button type="button" class="btn btn-sm" data-modal-pane="csv">Catalogue CSV</button>
       </div>
 
-      <!-- Pane 1: Easy In-App Login (Chrome 1-click OR Direct Email/Password in memory) -->
+      <p id="sessionFeedback" role="status" aria-live="polite"></p>
       <div id="modalPaneLogin" style="display:flex; flex-direction:column; gap:14px;">
-        <div style="background:var(--sand); border:1px solid var(--border); border-radius:14px; padding:14px;">
-          <div style="font-weight:800; font-size:13.5px; color:var(--navy-900); margin-bottom:4px;">
-            Option 1 (Recommandée) — Connexion via votre fenêtre Chrome
-          </div>
-          <p style="margin:0 0 10px; font-size:12.5px; color:var(--ink-500);">
-            Ouvre Chrome sur la page pro du fournisseur. Connectez-vous (gère CAPTCHA, 2FA &amp; anti-robot) puis fermez la fenêtre : la session passe au <strong style="color:var(--green);">vert</strong> automatiquement. <em>(En mode Service Windows, double-cliquez sur <code>Connecter-Chrome-B2B.bat</code> dans le dossier Station M.)</em>
-          </p>
-          <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <button type="button" class="btn btn-primary" id="launchBrowserLoginBtn">Ouvrir Chrome et me connecter</button>
-            <button type="button" class="btn" id="testSingleSessionBtn">Tester la session</button>
-            <button type="button" class="btn btn-danger" id="disconnectSessionBtn" style="display:none;">Déconnecter</button>
-          </div>
+        <p id="sessionLoginInstructions">Connectez-vous sur le site du fournisseur dans la fenêtre qui s’ouvre. Validez la double authentification si elle est demandée. Quand vos tarifs professionnels apparaissent, fermez la fenêtre pour vérifier la session.</p>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary" id="launchBrowserLoginBtn">Ouvrir Chrome et me connecter</button>
+          <button type="button" class="btn" id="testSingleSessionBtn">Vérifier maintenant</button>
+          <button type="button" class="btn btn-danger" id="disconnectSessionBtn" style="display:none;">Déconnecter</button>
         </div>
-
-        <form id="credentialsLoginForm" style="background:var(--cream); border:1px solid var(--border); border-radius:14px; padding:14px; display:flex; flex-direction:column; gap:10px;">
-          <div>
-            <div style="font-weight:800; font-size:13.5px; color:var(--navy-900);">
-              Option 2 — Initier le login directement ici
-            </div>
-            <p style="margin:2px 0 0; font-size:12px; color:var(--ink-500);">
-              Votre mot de passe n'est <strong>jamais enregistré</strong> : utilisé uniquement en mémoire pour obtenir les cookies de session.
-            </p>
-          </div>
-          <div class="field-grid">
-            <div class="field">
-              <label for="loginEmailInput">Email compte pro</label>
-              <input type="email" id="loginEmailInput" class="input" required placeholder="service@station-m.net" autocomplete="username" />
-            </div>
-            <div class="field">
-              <label for="loginPasswordInput">Mot de passe</label>
-              <input type="password" id="loginPasswordInput" class="input" required placeholder="••••••••" autocomplete="current-password" />
-            </div>
-          </div>
-          <div id="credentialsLoginMsg" style="display:none; font-size:12.5px; font-weight:600;"></div>
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-            <a href="#" target="_blank" rel="noopener" class="btn btn-sm" id="openSupplierLoginLink">Ouvrir le site ↗</a>
-            <button type="submit" id="credentialsSubmitBtn" class="btn btn-gold">Se connecter</button>
-          </div>
-        </form>
+        <p id="sessionWindowsHelp">Si Station M fonctionne en service Windows, ouvrez <code>Connecter-Chrome-B2B.bat</code> sur le poste de la boutique.</p>
       </div>
 
       <!-- Pane 2: Import Existing Chrome Session Cookies -->
@@ -693,7 +661,7 @@
             <textarea id="cookieHeaderInput" class="input" placeholder="Ex: PHPSESSID=abc123; form_key=xyz...   OU   [{&quot;name&quot;:&quot;...&quot;,&quot;value&quot;:&quot;...&quot;}]"></textarea>
           </div>
           <div style="display:flex; justify-content:flex-end;">
-            <button type="submit" class="btn btn-primary">Enregistrer la session Chrome</button>
+            <button type="submit" id="saveCookieSessionBtn" class="btn btn-primary">Vérifier et enregistrer</button>
           </div>
         </form>
       </div>
@@ -881,6 +849,6 @@
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
   <script src="/static/models_catalog.js?v=3.13"></script>
-  <script src="/static/app.js?v=4.3"></script>
+  <script src="/static/app.js?v=4.4"></script>
 </body>
 </html>

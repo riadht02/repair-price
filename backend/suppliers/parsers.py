@@ -692,7 +692,7 @@ def parse_foneday_json(
             )
         )
 
-    auth_needed = bool(out) and all(item.price_ht is None for item in out) and (saw_hidden_price or not price_map)
+    auth_needed = bool(out) and all(item.price_ht is None for item in out) and saw_hidden_price
     return out, auth_needed
 
 
@@ -1019,9 +1019,7 @@ def parse_melectronique_html(body: str, base_url: str) -> tuple[list[RawProduct]
 
         out.append(RawProduct(title=title, price_ht=price_val, url=href, sku=sku, in_stock=in_stock))
 
-    auth_needed = (bool(out) and all(item.price_ht is None for item in out)) or (
-        detect_login_gate(body) and not out
-    )
+    auth_needed = _needs_auth_from_items(body, out)
     return out, auth_needed
 
 

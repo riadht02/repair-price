@@ -21,6 +21,7 @@ from backend.classifier import (
     title_matches_query,
 )
 from backend.suppliers.demo_data import DEMO_LATENCIES_MS, get_demo_products_for_supplier
+from backend.suppliers.traffic import SupplierPool, SupplierPaused, retry_time, supplier_scope
 from backend.suppliers.parsers import (
     RawProduct,
     detect_bot_challenge,
@@ -32,10 +33,11 @@ from backend.suppliers.parsers import (
 )
 
 # Shared keep-alive HTTP connection pool for minimal latency across concurrent requests
-_HTTP_POOL = urllib3.PoolManager(
+_HTTP_POOL = SupplierPool(
     num_pools=16,
     maxsize=16,
-    retries=urllib3.Retry(total=1, connect=1, read=0, redirect=3, backoff_factor=0.1),
+    retries=urllib3.Retry(total=2, connect=0, read=0, redirect=2, status=0, other=0,
+                          respect_retry_after_header=False, raise_on_status=False),
 )
 
 USER_AGENT = (
@@ -350,9 +352,9 @@ def _sync_fetch_foneday(
         json_body={"skus": skus},
         extra_headers=price_headers,
     )
-    if detect_bot_challenge(p_body, p_status):
+    if p_status in (403, 429) or detect_bot_challenge(p_body, p_status):
         return 403, [], False, "cloudflare"
-    if p_status in (401, 403, 419):
+    if p_status == 401:
         return p_status, [], True, f"Session Foneday expirée ou CSRF invalide (HTTP {p_status})"
     if p_status >= 400:
         return p_status, [], False, f"Erreur tarif Foneday (HTTP {p_status})"
@@ -396,6 +398,22 @@ async def fetch_supplier_offers(
     timeout_sec: float = 6.0,
     demo_mode: bool = False,
 ) -> SupplierFetchResult:
+    with supplier_scope(supplier["id"], supplier["base_url"], timeout_sec + 3, supplier.get("session_epoch", 0)):
+        try:
+            result = await _fetch_supplier_offers(supplier, parsed, timeout_sec=timeout_sec, demo_mode=demo_mode)
+            if result.source != "live" or (result.status == "ok" and result.offers):
+                return result
+            if db.supplier_pause_until(supplier["id"]) <= time.time():
+                if result.status != "blocked":
+                    return result
+                db.pause_supplier(supplier["id"], retry_time(None, time.time()))
+        except SupplierPaused:
+            pass
+        return SupplierFetchResult(supplier["id"], supplier["name"], "blocked",
+                                   "Requêtes en pause à la demande du fournisseur.", 0, "live")
+
+
+async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) -> SupplierFetchResult:
     """Query a single supplier concurrently, preferring imported CSV catalog or fast HTTP with B2B cookies."""
     sid = supplier["id"]
     sname = supplier["name"]
@@ -476,6 +494,10 @@ async def fetch_supplier_offers(
         )
 
     # 3. Live B2B HTTP fetch (tries clean model collection URL first when supported, then search URL)
+    if db.supplier_pause_until(sid) > time.time():
+        raise SupplierPaused()
+    if supplier.get("session_state") == "expired" and supplier.get("last_status") == "session_expired":
+        return SupplierFetchResult(sid, sname, "auth_required", "Session expirée. Connectez votre compte.", 0, "live")
     saved_cookie_header = db.get_session_cookie_header(sid)
     cookie_header = saved_cookie_header
     extra_headers: dict[str, str] | None = None
@@ -608,10 +630,10 @@ async def fetch_supplier_offers(
                 continue
             if fetch_state != "ok":
                 continue
-            if detect_bot_challenge(html_p, st_p):
+            if st_p in (403, 429) or detect_bot_challenge(html_p, st_p):
                 blocked_count += 1
                 continue
-            if st_p in (401, 403):
+            if st_p == 401:
                 auth_error_count += 1
                 continue
             if st_p == 200:
@@ -659,7 +681,7 @@ async def fetch_supplier_offers(
                 supplier_id=sid,
                 supplier_name=sname,
                 status="blocked",
-                message="Vérification Cloudflare sur les fiches Pro — reconnectez via « Ouvrir Chrome »",
+                message="Consultation des fiches en pause à la demande du fournisseur.",
                 latency_ms=elapsed,
                 source="live",
             )
@@ -755,8 +777,8 @@ async def fetch_supplier_offers(
             return SupplierFetchResult(
                 supplier_id=sid,
                 supplier_name=sname,
-                status="auth_required",
-                message="Session Mobilax expirée — reconnectez-vous via Connecter-Chrome-B2B.bat",
+                status="error" if bearer.get("has_refresh") and not bearer.get("renewal_rejected") else "auth_required",
+                message="Renouvellement de session indisponible" if bearer.get("has_refresh") and not bearer.get("renewal_rejected") else "Session Mobilax expirée — reconnectez-vous via Connecter-Chrome-B2B.bat",
                 latency_ms=elapsed,
                 source="live",
             )
@@ -821,12 +843,12 @@ async def fetch_supplier_offers(
                 ),
                 timeout=timeout_sec + 2.5,
             )
-            if f_err == "cloudflare":
+            if f_status in (403, 429) or f_err == "cloudflare":
                 return SupplierFetchResult(
                     supplier_id=sid,
                     supplier_name=sname,
                     status="blocked",
-                    message="Vérification Cloudflare — connectez-vous via « Ouvrir Chrome »",
+                    message="Requêtes en pause à la demande du fournisseur.",
                     latency_ms=int((time.perf_counter() - t0) * 1000),
                     source="live",
                 )
@@ -880,16 +902,16 @@ async def fetch_supplier_offers(
                 ),
                 timeout=req_timeout + 1.0,
             )
-            if detect_bot_challenge(p_body, p_status):
+            if p_status in (403, 429) or detect_bot_challenge(p_body, p_status):
                 return SupplierFetchResult(
                     supplier_id=sid,
                     supplier_name=sname,
                     status="blocked",
-                    message="Vérification Cloudflare — connectez-vous via « Ouvrir Chrome »",
+                    message="Requêtes en pause à la demande du fournisseur.",
                     latency_ms=int((time.perf_counter() - t0) * 1000),
                     source="live",
                 )
-            if p_status in (401, 403):
+            if p_status == 401:
                 return SupplierFetchResult(
                     supplier_id=sid,
                     supplier_name=sname,
@@ -945,16 +967,16 @@ async def fetch_supplier_offers(
                     continue
                 if g_status in (404, 410):
                     continue
-                if detect_bot_challenge(g_body, g_status):
+                if g_status in (403, 429) or detect_bot_challenge(g_body, g_status):
                     return SupplierFetchResult(
                         supplier_id=sid,
                         supplier_name=sname,
                         status="blocked",
-                        message="Vérification Cloudflare — connectez-vous via « Ouvrir Chrome »",
+                        message="Requêtes en pause à la demande du fournisseur.",
                         latency_ms=int((time.perf_counter() - t0) * 1000),
                         source="live",
                     )
-                if g_status in (401, 403):
+                if g_status == 401:
                     return SupplierFetchResult(
                         supplier_id=sid,
                         supplier_name=sname,
@@ -1029,7 +1051,9 @@ async def fetch_supplier_offers(
                     mobilax_cid = new_b["customer_id"]
                     if "id_customer=" not in target_url:
                         target_url = f"{target_url}&id_customer={mobilax_cid}"
-                if new_b.get("token") and not new_b.get("expired"):
+                if new_b.get("has_refresh") and new_b.get("token") == failed_tok and not new_b.get("renewal_rejected"):
+                    return SupplierFetchResult(sid, sname, "error", "Renouvellement Mobilax indisponible.", 0, "live")
+                if new_b.get("token") and new_b["token"] != failed_tok and not new_b.get("expired"):
                     extra_headers = {
                         **(extra_headers or {}),
                         "Authorization": f"Bearer {new_b['token']}",
@@ -1042,7 +1066,7 @@ async def fetch_supplier_offers(
                             timeout=req_timeout + 1.0,
                         )
                     except Exception:
-                        pass
+                        return SupplierFetchResult(sid, sname, "error", "Vérification du renouvellement indisponible.", 0, "live")
 
             elapsed = int((time.perf_counter() - t0) * 1000)
 
@@ -1050,7 +1074,7 @@ async def fetch_supplier_offers(
                 # Direct collection slug didn't exist for this model — fall through to search URL
                 continue
 
-            if status_code in (401, 403) and not detect_bot_challenge(body, status_code):
+            if status_code == 401 and not detect_bot_challenge(body, status_code):
                 msg = (
                     f"Session Mobilax refusée (HTTP {status_code}) — reconnectez-vous"
                     if sid == "mobilax"
@@ -1065,12 +1089,12 @@ async def fetch_supplier_offers(
                     source="live",
                 )
 
-            if detect_bot_challenge(body, status_code):
+            if status_code in (403, 429) or detect_bot_challenge(body, status_code):
                 return SupplierFetchResult(
                     supplier_id=sid,
                     supplier_name=sname,
                     status="blocked",
-                    message="Vérification Cloudflare — connectez-vous via « Ouvrir Chrome »",
+                    message="Requêtes en pause à la demande du fournisseur.",
                     latency_ms=elapsed,
                     source="live",
                 )
@@ -1091,7 +1115,9 @@ async def fetch_supplier_offers(
                     mobilax_cid = new_b["customer_id"]
                     if "id_customer=" not in target_url:
                         target_url = f"{target_url}&id_customer={mobilax_cid}"
-                if new_b.get("token") and not new_b.get("expired"):
+                if new_b.get("has_refresh") and new_b.get("token") == failed_tok and not new_b.get("renewal_rejected"):
+                    return SupplierFetchResult(sid, sname, "error", "Renouvellement Mobilax indisponible.", 0, "live")
+                if new_b.get("token") and new_b["token"] != failed_tok and not new_b.get("expired"):
                     extra_headers = {
                         **(extra_headers or {}),
                         "Authorization": f"Bearer {new_b['token']}",
@@ -1115,6 +1141,8 @@ async def fetch_supplier_offers(
 
             collect(parsed_prods)
             if url_auth_needed:
+                if sid == "deshgsm" and "/suggest.json" in target_url:
+                    continue
                 auth_needed = True
                 break
             if matches:
@@ -1124,6 +1152,8 @@ async def fetch_supplier_offers(
     if not saw_products and not auth_needed and last_error is not None:
         return last_error
 
+    if auth_needed and not supplier.get("requires_auth"):
+        return SupplierFetchResult(sid, sname, "empty", "Aucun prix public disponible.", elapsed, "live")
     if auth_needed:
         msg = (
             f"Prix masqués sur Mobilax (id_customer={'OK' if mobilax_cid else 'absent'}) — reconnectez votre compte pro B2B"

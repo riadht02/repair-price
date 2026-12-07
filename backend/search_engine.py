@@ -110,10 +110,10 @@ async def stream_search_events(
     try:
         cached_offers = [] if force_refresh else db.get_cached_offers(parsed.query_key, ttl_hours=ttl_hours)
         # Keep cache matching mode (don't mix demo cached offers into live mode)
-        active_ids = {sup["id"] for sup in active_suppliers}
+        suppliers_by_id = {sup["id"]: sup for sup in active_suppliers}
         filtered_cache = [
             o for o in cached_offers
-            if o["supplier_id"] in active_ids and (o.get("raw_source") == "demo") == use_demo
+            if o["supplier_id"] in suppliers_by_id and (o.get("raw_source") == "demo") == use_demo
             and is_plausible_part_price(o["price_ht"], parsed.part_category)
             and title_matches_query(o["product_title"], parsed)
         ]
@@ -192,18 +192,21 @@ async def stream_search_events(
 
             # Never let Demo Mode or empty model searches corrupt real B2B session health!
             if not use_demo and res.source == "live":
-                if res.status == "ok" and res.offers:
+                supplier = suppliers_by_id[res.supplier_id]
+                if res.status == "ok" and res.offers and res.supplier_id != "deshgsm":
                     db.update_supplier_runtime(
                         res.supplier_id,
                         "session_active",
                         res.latency_ms,
+                        session_epoch=supplier["session_epoch"],
                         message=f"Actif en recherche ({len(res.offers)} offre(s) · {res.latency_ms} ms)",
                     )
-                elif res.status == "auth_required":
+                elif res.status == "auth_required" and supplier["requires_auth"] and supplier["has_session"]:
                     db.update_supplier_runtime(
                         res.supplier_id,
                         "session_expired",
                         res.latency_ms,
+                        session_epoch=supplier["session_epoch"],
                         message=res.message or "Session expirée (connexion requise)",
                     )
                 elif res.status == "blocked":
@@ -211,7 +214,8 @@ async def stream_search_events(
                         res.supplier_id,
                         "blocked",
                         res.latency_ms,
-                        message=res.message or "Bloqué Cloudflare / anti-robot",
+                        session_epoch=supplier["session_epoch"],
+                        message=res.message or "Requêtes en pause à la demande du fournisseur.",
                     )
 
             if res.status == "ok" and res.offers:
