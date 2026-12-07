@@ -26,7 +26,7 @@ from backend.pricing import aggregate_tiers, calculate_customer_price
 from backend.search_engine import resolve_demo_mode, stream_search_events
 from backend.suppliers.auth import (
     launch_chrome_login,
-    login_with_credentials,
+    onboard_session,
     verify_supplier_session,
 )
 from backend.suppliers.connector import fetch_supplier_offers
@@ -87,11 +87,6 @@ class SupplierPatch(BaseModel):
 class SessionPayload(BaseModel):
     cookie_header: str | None = None
     cookies_json: str | None = None
-
-
-class CredentialsLoginPayload(BaseModel):
-    email: str = Field(min_length=3)
-    password: str = Field(min_length=1)
 
 
 class CsvCatalogPayload(BaseModel):
@@ -253,45 +248,36 @@ async def api_save_supplier_session(
     if not existing:
         raise HTTPException(status_code=404, detail="Fournisseur introuvable")
 
-    if payload.cookies_json and payload.cookies_json.strip():
-        try:
-            parsed = json.loads(payload.cookies_json)
-            if not isinstance(parsed, list):
+    try:
+        if payload.cookies_json and payload.cookies_json.strip():
+            cookies = json.loads(payload.cookies_json)
+            if not isinstance(cookies, list):
                 raise ValueError("Le JSON doit être une liste de cookies.")
-            db.save_session_cookies(supplier_id, cookies=parsed)
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=f"JSON cookies invalide : {exc}") from exc
-    elif payload.cookie_header and payload.cookie_header.strip():
-        cleaned = payload.cookie_header.strip()
-        if cleaned.lower().startswith("cookie:"):
-            cleaned = cleaned.split(":", 1)[1].strip()
-        db.save_session_cookies(supplier_id, cookie_header=cleaned)
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail="Fournissez un en-tête Cookie ou un export JSON de cookies.",
-        )
-
-    chk = await verify_supplier_session(existing, timeout_sec=6.0)
-    return {
-        "ok": True,
-        "has_session": db.has_saved_session(supplier_id),
-        "active": bool(chk.get("active")),
-        "session_state": chk.get("session_state", "expired"),
-        "message": chk.get("message", ""),
-    }
+            fields = {"cookies": cookies}
+        elif payload.cookie_header and payload.cookie_header.strip():
+            header = payload.cookie_header.strip()
+            if header.lower().startswith("cookie:"):
+                header = header.split(":", 1)[1].strip()
+            fields = {"cookie_header": header}
+        else:
+            raise ValueError("Fournissez un en-tête Cookie ou un export JSON.")
+        return await asyncio.to_thread(onboard_session, existing, **fields)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.delete("/api/suppliers/{supplier_id}/session")
 async def api_clear_supplier_session(supplier_id: str) -> dict[str, Any]:
-    db.clear_session_cookies(supplier_id)
-    db.update_supplier_runtime(supplier_id, "disconnected", message="Session déconnectée")
+    supplier = db.get_supplier(supplier_id)
+    if not supplier:
+        raise HTTPException(status_code=404, detail="Fournisseur introuvable")
+    db.disconnect_session(supplier["id"])
     return {"ok": True, "has_session": False, "session_state": "disconnected"}
 
 
 @app.post("/api/suppliers/check-sessions")
 async def api_check_all_sessions() -> list[dict[str, Any]]:
-    """Verify all enabled suppliers' B2B sessions concurrently (green = proven priced results, red = broken/expired)."""
+    """Check price access on demand for each enabled supplier."""
     suppliers = [s for s in db.list_suppliers() if s["enabled"]]
     timeout_sec = float(db.get_settings().get("supplier_timeout_sec", "6"))
     probe_timeout = min(8.0, max(6.0, timeout_sec))
@@ -313,15 +299,8 @@ async def api_check_one_session(supplier_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/suppliers/{supplier_id}/login-credentials")
-async def api_login_credentials(
-    supplier_id: str,
-    payload: CredentialsLoginPayload,
-) -> dict[str, Any]:
-    """Initiate B2B login directly from the app in memory (credentials are never stored on disk)."""
-    existing = next((s for s in db.list_suppliers() if s["id"] == supplier_id), None)
-    if not existing:
-        raise HTTPException(status_code=404, detail="Fournisseur introuvable")
-    return await login_with_credentials(existing, payload.email, payload.password)
+async def api_login_credentials(supplier_id: str) -> None:
+    raise HTTPException(status_code=410, detail="Ouvrez Chrome pour vous connecter directement chez le fournisseur.")
 
 
 @app.post("/api/suppliers/{supplier_id}/browser-login")
@@ -332,14 +311,9 @@ async def api_browser_login(supplier_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Fournisseur introuvable")
 
     try:
-        res = await launch_chrome_login(existing)
+        return await launch_chrome_login(existing)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"Erreur navigateur : {exc}") from exc
-
-    if not res.get("ok"):
-        raise HTTPException(status_code=400, detail=res.get("message", "Connexion non finalisée."))
-    return res
-
 
 @app.post("/api/suppliers/{supplier_id}/catalog-csv")
 async def api_import_catalog_csv(

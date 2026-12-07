@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import sys
-import urllib.request
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -22,26 +21,6 @@ os.environ["STATION_M_SERVICE"] = "0"
 
 from backend import db
 from backend.suppliers.auth import _sync_launch_chrome_login
-
-
-def _notify_running_service(supplier_id: str) -> None:
-    port_file = db.DATA_DIR / "runtime_port.txt"
-    port = "8765"
-    if port_file.exists():
-        try:
-            port = port_file.read_text(encoding="utf-8").strip() or "8765"
-        except Exception:
-            pass
-    try:
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/suppliers/{supplier_id}/check-session",
-            method="POST",
-            data=b"",
-        )
-        with urllib.request.urlopen(req, timeout=8.0):
-            pass
-    except Exception:
-        pass
 
 
 def _connect_one(supplier: dict) -> None:
@@ -57,10 +36,8 @@ def _connect_one(supplier: dict) -> None:
         print(f"[ERREUR] {exc}")
         return
 
-    icon = "[VERT - VERIFIE]" if res.get("ok") else "[ROUGE - NON FONCTIONNEL]"
+    icon = "[VERIFIE]" if res.get("ok") else "[EN PAUSE]" if res.get("session_state") == "paused" else "[NON VERIFIE]"
     print(f"    Resultat : {icon} {res.get('message', '')}")
-    if res.get("cookies_saved", 0) > 0:
-        _notify_running_service(supplier["id"])
 
 
 def main() -> None:
@@ -87,6 +64,8 @@ def main() -> None:
             st = s.get("session_state")
             if st == "active":
                 tag = "VERT  (Verifiee)    "
+            elif st == "paused":
+                tag = "JAUNE (En pause)    "
             elif st == "unverified":
                 tag = "JAUNE (A verifier)  "
             elif st == "expired":

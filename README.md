@@ -25,15 +25,13 @@ Prérequis : **Python 3.10+** installé ([python.org/downloads](https://www.pyth
    - **Linux / Terminal** : `./start.sh`
 3. L'application choisit automatiquement un port libre (par défaut **`8765`**, jamais en conflit avec le port `8080`), attend que le serveur soit prêt, puis s'ouvre automatiquement dans votre navigateur. Elle reste aussi accessible sur le Wi-Fi de la boutique (tablette/téléphone) à l'adresse affichée dans la fenêtre.
 
-*(Optionnel, uniquement pour le bouton « Ouvrir Chromium » en lancement ponctuel : exécutez une fois `.venv/bin/playwright install chromium` sur Mac/Linux ou `.venv\Scripts\playwright.exe install chromium` sur Windows. En mode Service Windows, utilisez le login direct dans l'app, le collage Cookie-Editor ou l'import CSV.)*
+*(Optionnel, uniquement pour le bouton « Ouvrir Chromium » en lancement ponctuel : exécutez une fois `.venv/bin/playwright install chromium` sur Mac/Linux ou `.venv\Scripts\playwright.exe install chromium` sur Windows. En mode Service Windows, lancez `Connecter-Chrome-B2B.bat` sur le poste de la boutique.)*
 
 ## Connexion à vos comptes B2B (sans stocker de mot de passe)
 1. Ouvrez l'onglet **Fournisseurs** (9 grossistes actifs par défaut : DeshGSM, Utopya, Tout-Pour-Phone, Mobilax, LCD-Phone, Pieces2Mobile, Jen's Mobiles, AxessPOP, France Access — plus 8 grossistes complémentaires préconfigurés en désactivé prêts à activer après création de compte : World iTech, SOSav, Brico-Phone, M-Électronique, Foneday, cPix, Horepa, MyPart).
-2. Un voyant **vert** indique une session active, un voyant **rouge** une connexion requise. Cliquez sur un fournisseur pour vous connecter.
-3. Trois méthodes disponibles :
-   - **Ouvrir Chrome et me connecter** : connectez-vous manuellement une seule fois (gère 2FA & Cloudflare) puis fermez la fenêtre ; vos cookies sont enregistrés localement dans `data/sessions/` (`chmod 600`).
-   - **Login direct dans l'app** : identifiants utilisés uniquement en mémoire (jamais enregistrés sur disque) pour obtenir les cookies de session.
-   - **Session Chrome existante / Catalogue CSV** : collez un export Cookie-Editor (JSON) ou importez un tarif CSV pour des réponses instantanées (< 5 ms).
+2. Cliquez sur **Ouvrir Chrome et me connecter** et saisissez vos identifiants sur le site du fournisseur. Terminez la double authentification, affichez vos prix professionnels puis fermez la fenêtre. Station M vérifie la session avant de remplacer une connexion existante. Pour importer une connexion déjà ouverte, choisissez **Session Chrome existante**.
+3. Le voyant vert indique que Station M a pu lire les tarifs. Pour un fournisseur public, il indique la disponibilité des prix publics. Une vérification indisponible laisse la session enregistrée. En cas de refus temporaire du fournisseur, Station M affiche la date de reprise possible. Vous pouvez continuer à utiliser les catalogues CSV pendant la pause.
+4. **Vérifier maintenant** contrôle un seul fournisseur. **Vérifier toutes les sessions** lance une vérification manuelle des fournisseurs activés.
 
 ## Fonctionnalités
 - **Saisie assistée en 3 étapes** : 1. Pièce (boutons radio + champ *Autre*) → 2. Marque → 3. Modèle avec auto-complétion instantanée (`↑` `↓` `Entrée`), filtrage strict des variantes et exclusion des accessoires.

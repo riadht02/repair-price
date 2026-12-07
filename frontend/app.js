@@ -398,7 +398,9 @@ function startSearch(query, { forceRefresh = false } = {}) {
       const stateEl = pill.querySelector(".sup-pill-state");
       if (data.status === "ok") {
         stateEl.textContent = `${data.offers_added} offre${data.offers_added > 1 ? "s" : ""} · ${data.latency_ms} ms`;
-      } else if (data.status === "auth_required" || data.status === "blocked") {
+      } else if (data.status === "blocked") {
+        stateEl.textContent = "En pause";
+      } else if (data.status === "auth_required") {
         stateEl.textContent = "Se connecter →";
         pill.style.cursor = "pointer";
         pill.onclick = () => {
@@ -2318,6 +2320,13 @@ async function loadSuppliers() {
     state.suppliers = await api("/api/suppliers");
     renderSessionsBar();
     renderSuppliers();
+    if (state.modalSupplier) {
+      const fresh = state.suppliers.find((s) => s.id === state.modalSupplier.id);
+      if (fresh) {
+        state.modalSupplier = fresh;
+        updateSessionControls(fresh);
+      }
+    }
   } catch (err) {
     toast(err.message, "err");
   }
@@ -2328,20 +2337,22 @@ function isSupplierActive(s) {
 }
 
 function isSupplierUnverified(s) {
-  return s.session_state === "unverified";
+  return ["unverified", "paused"].includes(s.session_state);
 }
 
 function formatSessionStatusLabel(s) {
   if (!s.enabled) return "Désactivé";
   if (s.session_state === "active") {
-    return !s.requires_auth && !s.has_session ? "Prix publics OK" : "Session vérifiée";
+    return !s.requires_auth ? "Prix publics vérifiés" : "Session vérifiée";
+  }
+  if (s.session_state === "paused") {
+    const until = new Date(s.pause_until * 1000).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
+    return `En pause jusqu’au ${until}`;
   }
   if (s.session_state === "unverified") {
-    return "À vérifier…";
+    return s.last_status === "session_error" ? "Vérification indisponible" : "À vérifier";
   }
   if (s.session_state === "expired") {
-    if (s.last_status === "blocked") return "Bloqué Cloudflare";
-    if (s.last_status === "session_error") return "Injoignable";
     return "Session expirée";
   }
   if (s.catalog_count > 0) return "Catalogue CSV";
@@ -2380,7 +2391,7 @@ function renderSessionsBar() {
       ? "pill pill-amber"
       : "pill pill-red";
   summaryEl.textContent = unverifiedCount > 0
-    ? `${activeCount}/${enabled.length} vérifié${activeCount > 1 ? "s" : ""} · ${unverifiedCount} en test`
+    ? `${activeCount}/${enabled.length} vérifié${activeCount > 1 ? "s" : ""} · ${unverifiedCount} en attente`
     : `${activeCount}/${enabled.length} vérifié${activeCount > 1 ? "s" : ""}`;
 
   const topDot = $("#sessionsTopDot");
@@ -2396,8 +2407,8 @@ function renderSessionsBar() {
   if (topText) {
     topText.textContent =
       unverifiedCount > 0
-        ? `${activeCount}/${enabled.length} B2B · test`
-        : `${activeCount}/${enabled.length} B2B`;
+        ? `${activeCount}/${enabled.length} · en attente`
+        : `${activeCount}/${enabled.length} vérifiés`;
   }
 
   const enabledChipsHtml = enabled
@@ -2411,7 +2422,7 @@ function renderSessionsBar() {
         : "is-inactive";
       const dotCls = active ? "green" : unverified ? "amber" : "red";
       const statusText = formatSessionStatusLabel(s);
-      const actionText = active ? "Gérer" : unverified ? "Tester" : "Connecter →";
+      const actionText = s.session_state === "paused" ? "Détails" : active ? "Gérer" : unverified ? "Tester" : "Connecter →";
       const tip = formatSessionTooltip(s);
       return `
         <button type="button" class="session-chip ${chipCls}" data-quick-connect="${esc(s.id)}" title="${esc(tip)}">
@@ -2476,7 +2487,7 @@ async function checkAllSessions({ quiet = false } = {}) {
     await loadSuppliers();
     if (!quiet) {
       const okCount = results.filter((r) => r.active).length;
-      toast(`Vérification live terminée : ${okCount}/${results.length} fournisseur(s) fonctionnel(s)`, okCount > 0 ? "ok" : "err");
+      toast(`Prix vérifiés pour ${okCount}/${results.length} fournisseur(s)`, okCount === results.length ? "ok" : "");
     }
   } catch (err) {
     if (!quiet) toast(err.message, "err");
@@ -2486,20 +2497,6 @@ async function checkAllSessions({ quiet = false } = {}) {
       b.disabled = false;
       b.textContent = b.id === "checkAllSessionsBtn2" ? "Vérifier toutes les sessions" : "Vérifier les sessions";
     });
-  }
-}
-
-function maybeAutoVerifySessions() {
-  const nowSec = Date.now() / 1000;
-  const needsProbe = state.suppliers.some((s) => {
-    if (!s.enabled) return false;
-    if (s.requires_auth && !s.has_session) return false;
-    if (s.session_state === "unverified") return true;
-    const ageSec = s.last_checked_at ? nowSec - Number(s.last_checked_at) : 999999;
-    return ageSec > 300; // Re-verify silently if last check is older than 5 min
-  });
-  if (needsProbe) {
-    checkAllSessions({ quiet: true });
   }
 }
 
@@ -2517,9 +2514,11 @@ function renderSuppliers() {
     if (sum) {
       const on = state.suppliers.filter((s) => s.enabled);
       const ok = on.filter((s) => isSupplierActive(s)).length;
-      const bad = on.length - ok;
+      const bad = on.filter((s) => ["expired", "disconnected"].includes(s.session_state)).length;
+      const waiting = on.length - ok - bad;
       sum.innerHTML = `<strong class="sum-ok">${ok} prêt${ok > 1 ? "s" : ""}</strong>` +
-        (bad ? ` · <strong class="sum-bad">${bad} à reconnecter</strong>` : "") +
+        (bad ? ` · <strong class="sum-bad">${bad} à connecter</strong>` : "") +
+        (waiting ? ` · ${waiting} en attente` : "") +
         ` · ${state.suppliers.length - on.length} désactivé${state.suppliers.length - on.length > 1 ? "s" : ""}`;
     }
   }
@@ -2585,10 +2584,10 @@ function renderSuppliers() {
           <p class="supplier-card-notes">${esc(s.notes || s.search_url)}</p>
           <div class="supplier-card-actions">
             <button type="button" class="btn btn-sm ${active || disabled ? "" : "btn-primary"}" data-connect-sup="${esc(s.id)}">
-              ${active ? "Gérer / Reconnecter" : "Se connecter"}
+              ${s.session_state === "paused" || !s.requires_auth || active ? "Gérer" : "Se connecter"}
             </button>
             ${accountLink}
-            <button type="button" class="btn btn-sm" data-check-sup="${esc(s.id)}">Tester</button>
+            <button type="button" class="btn btn-sm" data-check-sup="${esc(s.id)}" ${s.session_state === "paused" ? "disabled" : ""}>Tester</button>
             <button type="button" class="btn btn-sm btn-danger" data-delete-sup="${esc(s.id)}">Supprimer</button>
           </div>
         </div>
@@ -2650,42 +2649,58 @@ function renderSuppliers() {
   });
 }
 
-function updateModalStatusBadge(sup) {
-  const pill = $("#modalSessionStatusPill");
-  if (!pill) return;
+const pendingSessionActions = new Map();
+
+function updateSessionControls(sup) {
   const active = isSupplierActive(sup);
-  const unverified = isSupplierUnverified(sup);
-  if (active) {
-    pill.className = "pill pill-green";
-    pill.innerHTML = `<span class="session-dot green" style="width:7px;height:7px;box-shadow:none;"></span>${esc(formatSessionStatusLabel(sup))}`;
-  } else if (unverified) {
-    pill.className = "pill pill-amber";
-    pill.innerHTML = `<span class="session-dot amber" style="width:7px;height:7px;box-shadow:none;"></span>À vérifier`;
-  } else if (sup.session_state === "expired") {
-    pill.className = "pill pill-red";
-    pill.innerHTML = `<span class="session-dot red" style="width:7px;height:7px;box-shadow:none;"></span>${esc(formatSessionStatusLabel(sup))}`;
-  } else {
-    pill.className = "pill pill-red";
-    pill.innerHTML = `<span class="session-dot red" style="width:7px;height:7px;box-shadow:none;"></span>Non connecté`;
+  const pill = $("#modalSessionStatusPill");
+  const color = active ? "green" : isSupplierUnverified(sup) ? "amber" : "red";
+  pill.className = `pill pill-${color}`;
+  pill.textContent = formatSessionStatusLabel(sup);
+  const busy = pendingSessionActions.has(sup.id);
+  const paused = sup.session_state === "paused";
+  for (const id of ["launchBrowserLoginBtn", "saveCookieSessionBtn", "testSingleSessionBtn"]) {
+    $("#" + id).disabled = busy || paused;
   }
+  $("#disconnectSessionBtn").style.display = sup.has_session ? "inline-flex" : "none";
+  $("#testSingleSessionBtn").disabled ||= Boolean(sup.requires_auth && !sup.has_session);
+  $("#launchBrowserLoginBtn").textContent = sup.requires_auth ? "Ouvrir Chrome et me connecter" : "Connecter un compte facultatif";
 }
 
 function openSessionModal(sup) {
   state.modalSupplier = sup;
-  $("#sessionModalTitle").textContent = `Connexion B2B — ${sup.name}`;
-  updateModalStatusBadge(sup);
-  $("#openSupplierLoginLink").href = sup.login_url || sup.base_url;
-  $("#disconnectSessionBtn").style.display = sup.has_session ? "inline-flex" : "none";
+  $("#sessionModalTitle").textContent = sup.name;
+  updateSessionControls(sup);
+  $("#sessionFeedback").textContent = pendingSessionActions.get(sup.id) || (sup.session_state === "paused"
+    ? formatSessionStatusLabel(sup) : sup.last_message || (sup.requires_auth ? "" : "Ce fournisseur affiche ses prix publiquement."));
   $("#cookieHeaderInput").value = "";
   $("#csvTextInput").value = "";
-  $("#loginPasswordInput").value = "";
-  const msgEl = $("#credentialsLoginMsg");
-  if (msgEl) {
-    msgEl.style.display = "none";
-    msgEl.textContent = "";
-  }
   switchModalPane("login");
   $("#sessionModalBackdrop").classList.add("open");
+}
+
+async function runSessionAction(endpoint, progress, payload) {
+  const sup = state.modalSupplier;
+  if (!sup || pendingSessionActions.has(sup.id) || sup.session_state === "paused") return;
+  pendingSessionActions.set(sup.id, progress);
+  updateSessionControls(sup);
+  $("#sessionFeedback").textContent = progress;
+  try {
+    const res = await api(`/api/suppliers/${sup.id}/${endpoint}`, {
+      method: "POST", ...(payload ? { body: JSON.stringify(payload) } : {}),
+    });
+    await loadSuppliers();
+    if (state.modalSupplier?.id !== sup.id) return;
+    state.modalSupplier = state.suppliers.find((s) => s.id === sup.id) || sup;
+    if (res.needs_cookie_paste) switchModalPane("cookie");
+    $("#sessionFeedback").textContent = res.message;
+    if (res.active) toast(`${sup.name} · ${res.message}`, "ok");
+  } catch (err) {
+    if (state.modalSupplier?.id === sup.id) $("#sessionFeedback").textContent = err.message;
+  } finally {
+    pendingSessionActions.delete(sup.id);
+    if (state.modalSupplier?.id === sup.id) updateSessionControls(state.modalSupplier);
+  }
 }
 
 function switchModalPane(pane) {
@@ -3342,126 +3357,46 @@ function wireEvents() {
   $("#checkAllSessionsBtn2")?.addEventListener("click", checkAllSessions);
 
   // Session modal
-  $("#closeSessionModalBtn").addEventListener("click", () =>
-    $("#sessionModalBackdrop").classList.remove("open")
-  );
+  $("#closeSessionModalBtn").addEventListener("click", () => {
+    state.modalSupplier = null;
+    $("#cookieHeaderInput").value = "";
+    $("#sessionModalBackdrop").classList.remove("open");
+  });
   $$("[data-modal-pane]").forEach((btn) => {
     btn.addEventListener("click", () => switchModalPane(btn.dataset.modalPane));
   });
 
-  $("#testSingleSessionBtn")?.addEventListener("click", async () => {
-    if (!state.modalSupplier) return;
-    const btn = $("#testSingleSessionBtn");
-    btn.disabled = true;
-    btn.textContent = "Test…";
-    try {
-      const res = await api(`/api/suppliers/${state.modalSupplier.id}/check-session`, { method: "POST" });
-      toast(`${res.supplier_name} : ${res.message}`, res.active ? "ok" : "err");
-      await loadSuppliers();
-      const fresh = state.suppliers.find((x) => x.id === state.modalSupplier.id);
-      if (fresh) {
-        state.modalSupplier = fresh;
-        updateModalStatusBadge(fresh);
-      }
-    } catch (err) {
-      toast(err.message, "err");
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "Tester la session";
-    }
-  });
-
-  $("#credentialsLoginForm")?.addEventListener("submit", async (e) => {
+  $("#testSingleSessionBtn").addEventListener("click", () =>
+    runSessionAction("check-session", "Vérification des prix en cours…")
+  );
+  $("#cookieSessionForm").addEventListener("submit", (e) => {
     e.preventDefault();
-    if (!state.modalSupplier) return;
-    const email = $("#loginEmailInput").value.trim();
-    const password = $("#loginPasswordInput").value;
-    const btn = $("#credentialsSubmitBtn");
-    const msgEl = $("#credentialsLoginMsg");
-    btn.disabled = true;
-    btn.textContent = "Connexion…";
-    msgEl.style.display = "none";
-
-    try {
-      const res = await api(`/api/suppliers/${state.modalSupplier.id}/login-credentials`, {
-        method: "POST",
-        body: JSON.stringify({ email, password }),
-      });
-      // Immediately clear password from input DOM
-      $("#loginPasswordInput").value = "";
-      if (res.ok) {
-        toast(res.message || "Session connectée !", "ok");
-        await loadSuppliers();
-        $("#sessionModalBackdrop").classList.remove("open");
-      } else {
-        msgEl.style.display = "block";
-        msgEl.style.color = "var(--red)";
-        msgEl.textContent = res.message || "Connexion refusée.";
-        loadSuppliers();
-      }
-    } catch (err) {
-      $("#loginPasswordInput").value = "";
-      msgEl.style.display = "block";
-      msgEl.style.color = "var(--red)";
-      msgEl.textContent = err.message;
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "Se connecter";
-    }
-  });
-
-  $("#cookieSessionForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    if (!state.modalSupplier) return;
     const raw = $("#cookieHeaderInput").value.trim();
     if (!raw) return toast("Collez votre Cookie ou JSON cookies", "err");
-    const payload = raw.startsWith("[") ? { cookies_json: raw } : { cookie_header: raw };
-    const supName = state.modalSupplier.name;
-    toast(`Vérification live de la session ${supName}…`, "");
-    try {
-      const res = await api(`/api/suppliers/${state.modalSupplier.id}/session`, {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      if (res.active) {
-        toast(`Session ${supName} vérifiée : ${res.message || "prix reçus"}`, "ok");
-        $("#sessionModalBackdrop").classList.remove("open");
-      } else {
-        toast(`Session ${supName} enregistrée mais NON fonctionnelle : ${res.message || "aucun prix renvoyé"}`, "err");
-      }
-      loadSuppliers();
-    } catch (err) {
-      toast(err.message, "err");
-    }
+    $("#cookieHeaderInput").value = "";
+    runSessionAction("session", "Vérification de la session importée…",
+      raw.startsWith("[") ? { cookies_json: raw } : { cookie_header: raw });
   });
 
   $("#disconnectSessionBtn").addEventListener("click", async () => {
     if (!state.modalSupplier) return;
     try {
-      await api(`/api/suppliers/${state.modalSupplier.id}/session`, { method: "DELETE" });
-      toast(`Session ${state.modalSupplier.name} supprimée`, "ok");
-      $("#sessionModalBackdrop").classList.remove("open");
+      const sup = state.modalSupplier;
+      await api(`/api/suppliers/${sup.id}/session`, { method: "DELETE" });
+      toast(`Session ${sup.name} supprimée`, "ok");
+      if (state.modalSupplier?.id === sup.id) {
+        state.modalSupplier = null;
+        $("#sessionModalBackdrop").classList.remove("open");
+      }
       loadSuppliers();
     } catch (err) {
       toast(err.message, "err");
     }
   });
 
-  $("#launchBrowserLoginBtn").addEventListener("click", async () => {
-    if (!state.modalSupplier) return;
-    toast("Ouverture de Chrome sur votre poste… connectez-vous puis fermez la fenêtre.", "");
-    try {
-      const res = await api(`/api/suppliers/${state.modalSupplier.id}/browser-login`, {
-        method: "POST",
-      });
-      toast(res.message || `Connexion réussie (${res.cookies_saved} cookies)`, "ok");
-      $("#sessionModalBackdrop").classList.remove("open");
-      loadSuppliers();
-    } catch (err) {
-      toast(err.message, "err");
-      loadSuppliers();
-    }
-  });
+  $("#launchBrowserLoginBtn").addEventListener("click", () =>
+    runSessionAction("browser-login", "Connectez-vous dans Chrome, affichez vos tarifs puis fermez la fenêtre.")
+  );
 
   $("#csvFileInput").addEventListener("change", async (e) => {
     const file = e.target.files[0];
@@ -4548,10 +4483,10 @@ async function loadQuickAccess() {
   await Promise.all([loadSettings(), loadSuppliers(), loadQuickAccess()]);
   renderRepairCart();
   connectUsbStream();
-  // Vérification live silencieuse des sessions (au démarrage puis toutes les 5 min)
-  // pour que le vert/rouge reflète TOUJOURS l'état réel des fournisseurs.
-  maybeAutoVerifySessions();
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") loadSuppliers();
+  });
   setInterval(() => {
-    if (document.visibilityState === "visible") maybeAutoVerifySessions();
-  }, 5 * 60 * 1000);
+    if (document.visibilityState === "visible") loadSuppliers();
+  }, 60000);
 })();

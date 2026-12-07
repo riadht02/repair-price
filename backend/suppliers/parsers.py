@@ -48,7 +48,7 @@ BOT_CHALLENGE_MARKERS = (
 )
 
 PRICE_RE = re.compile(
-    r"(?<!\d)(\d{1,4}(?:[\s\u00a0.,]\d{2})?)\s*(?:€|&euro;|eur)",
+    r"(?<!\d)([-−]?\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?)\s*(?:€|&euro;|eur)",
     re.IGNORECASE,
 )
 
@@ -56,8 +56,8 @@ PRICE_RE = re.compile(
 def parse_euro_price(text: str) -> float | None:
     if not text:
         return None
-    cleaned = html.unescape(text).replace("\u00a0", " ").replace(" ", "")
-    m = re.search(r"(\d{1,4}(?:[.,]\d{1,6})?)", cleaned)
+    cleaned = html.unescape(text).replace("\u00a0", "").replace("\u202f", "").replace(" ", "").replace("−", "-")
+    m = re.search(r"([-+]?\d+(?:[.,]\d+)*(?:[eE][-+]?\d+)?)", cleaned)
     if not m:
         return None
     try:
@@ -309,22 +309,17 @@ def parse_mobilax_json(body: str, base_url: str) -> tuple[list[RawProduct], bool
                 title = f"{title} ({mv_str})"
                 title_low_m = title.lower()
 
-        raw_price: Any = None
+        price_val = None
         for pk in price_keys:
-            if pk in p:
-                saw_any_price_key = True
-                candidate = p.get(pk)
-                if isinstance(candidate, dict):
-                    candidate = candidate.get("price") if candidate.get("price") is not None else (
-                        candidate.get("value") if candidate.get("value") is not None else candidate.get("amount")
-                    )
-                if candidate is not None and str(candidate).strip() != "":
-                    raw_price = candidate
-                    break
-
-        price_val: float | None = None
-        if raw_price is not None:
-            price_val = parse_euro_price(str(raw_price))
+            if pk not in p:
+                continue
+            saw_any_price_key = True
+            candidate = p[pk]
+            if isinstance(candidate, dict):
+                candidate = next((candidate[k] for k in ("price", "value", "amount") if candidate.get(k) is not None), None)
+            price_val = parse_euro_price(str(candidate)) if candidate is not None else None
+            if price_val is not None:
+                break
 
         slug = str(p.get("url") or "").lstrip("/")
         href = urljoin(base_url.rstrip("/") + "/", slug) if slug else base_url
@@ -352,14 +347,18 @@ def parse_shopify_suggest(body: str, base_url: str) -> tuple[list[RawProduct], b
     except json.JSONDecodeError:
         return [], False
 
-    products = (
-        data.get("resources", {}).get("results", {}).get("products")
-        or data.get("products")
-        or []
-    )
+    if not isinstance(data, dict):
+        return [], False
+    resources = data.get("resources")
+    results = resources.get("results") if isinstance(resources, dict) else None
+    products = (results.get("products") if isinstance(results, dict) else None) or data.get("products")
+    if not isinstance(products, list):
+        return [], False
     out: list[RawProduct] = []
     saw_zero_or_hidden = False
     for p in products:
+        if not isinstance(p, dict):
+            continue
         title = html.unescape(str(p.get("title") or "")).strip()
         if not title:
             continue
@@ -369,9 +368,9 @@ def parse_shopify_suggest(body: str, base_url: str) -> tuple[list[RawProduct], b
         if raw_price is not None:
             try:
                 num = float(str(raw_price).replace(",", "."))
-                if num > 2500 and float(int(num)) == num:
+                if num > 2500 and num.is_integer():
                     num = num / 100.0
-                if num > 0.5:
+                if 0.5 < num <= 2500:
                     price_val = round(num, 2)
                 else:
                     saw_zero_or_hidden = True
@@ -693,7 +692,7 @@ def parse_foneday_json(
             )
         )
 
-    auth_needed = bool(out) and all(item.price_ht is None for item in out) and (saw_hidden_price or not price_map)
+    auth_needed = bool(out) and all(item.price_ht is None for item in out) and saw_hidden_price
     return out, auth_needed
 
 
@@ -1020,9 +1019,7 @@ def parse_melectronique_html(body: str, base_url: str) -> tuple[list[RawProduct]
 
         out.append(RawProduct(title=title, price_ht=price_val, url=href, sku=sku, in_stock=in_stock))
 
-    auth_needed = (bool(out) and all(item.price_ht is None for item in out)) or (
-        detect_login_gate(body) and not out
-    )
+    auth_needed = _needs_auth_from_items(body, out)
     return out, auth_needed
 
 

@@ -1,18 +1,17 @@
-"""B2B supplier authentication helpers: live session verification, in-memory form login, and local Chrome login."""
+"""B2B supplier authentication helpers: supplier-owned browser sign-in and price verification."""
 
 from __future__ import annotations
 
 import asyncio
-import html
-import http.cookiejar
+import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
+from collections import defaultdict
 from typing import Any
 
 import urllib3
@@ -31,236 +30,14 @@ from backend.suppliers.parsers import (
     parse_doofinder_json,
     parse_tout_pour_phone_product_html,
 )
+from backend.suppliers.traffic import SupplierPaused, retry_time, supplier_scope
+
 
 # Mobilax rotates its single-use refreshToken on every refresh call.
 # Serialize all refreshes across concurrent search / multi-part / session-check threads
 # so two workers never send the same refreshToken twice and invalidate it.
 _MOBILAX_REFRESH_LOCK = threading.Lock()
-
-CAPTCHA_MARKERS = (
-    "g-recaptcha",
-    "recaptcha/api",
-    "h-captcha",
-    "hcaptcha.com",
-    "cf-turnstile",
-    "challenges.cloudflare.com",
-)
-
-LOGIN_FAIL_MARKERS = (
-    "identifiants invalides",
-    "mot de passe incorrect",
-    "email ou mot de passe",
-    "invalid login",
-    "incorrect email",
-    "echec d'authentification",
-    "échec d'authentification",
-    "compte introuvable",
-    "bad credentials",
-    "login failed",
-)
-
-
-def _has_captcha(html_body: str) -> bool:
-    low = html_body.lower()
-    return any(m in low for m in CAPTCHA_MARKERS)
-
-
-def _extract_login_form(html_body: str, page_url: str) -> tuple[str, dict[str, str], str, str]:
-    """Find the login <form>, its action URL, hidden fields (CSRF), and email/password input names."""
-    forms = re.findall(r"<form\b[^>]*>.*?</form>", html_body, flags=re.IGNORECASE | re.DOTALL)
-    chosen = ""
-    for f in forms:
-        if re.search(r'type=["\']password["\']', f, re.IGNORECASE):
-            chosen = f
-            break
-    if not chosen:
-        return page_url, {}, "email", "password"
-
-    action_m = re.search(r'action=["\']([^"\']*)["\']', chosen, re.IGNORECASE)
-    action_url = urllib.parse.urljoin(page_url, html.unescape(action_m.group(1))) if action_m else page_url
-
-    hidden_fields: dict[str, str] = {}
-    email_field = "email"
-    password_field = "password"
-
-    for inp in re.finditer(r"<input\b[^>]*>", chosen, flags=re.IGNORECASE):
-        tag = inp.group(0)
-        name_m = re.search(r'name=["\']([^"\']+)["\']', tag, re.IGNORECASE)
-        if not name_m:
-            continue
-        name = html.unescape(name_m.group(1))
-        type_m = re.search(r'type=["\']([^"\']+)["\']', tag, re.IGNORECASE)
-        itype = (type_m.group(1).lower() if type_m else "text")
-        val_m = re.search(r'value=["\']([^"\']*)["\']', tag, re.IGNORECASE)
-        val = html.unescape(val_m.group(1)) if val_m else ""
-
-        if itype == "hidden":
-            hidden_fields[name] = val
-        elif itype == "password":
-            password_field = name
-        elif itype in ("email", "text") and any(
-            k in name.lower() for k in ("email", "mail", "user", "login", "identifiant")
-        ):
-            email_field = name
-
-    # Common platform hints
-    if "submitLogin" not in hidden_fields and "prestashop" in html_body.lower():
-        hidden_fields["submitLogin"] = "1"
-
-    return action_url, hidden_fields, email_field, password_field
-
-
-def _sync_login_with_credentials(
-    supplier: dict[str, Any],
-    email: str,
-    password: str,
-    timeout_sec: float = 10.0,
-) -> dict[str, Any]:
-    """Perform an in-memory HTTP form login (never writes email/password to disk). Saves only session cookies."""
-    login_url = supplier.get("login_url") or supplier["base_url"]
-    jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    opener.addheaders = [
-        ("User-Agent", USER_AGENT),
-        ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
-        ("Accept-Language", "fr-FR,fr;q=0.9"),
-    ]
-
-    try:
-        with opener.open(login_url, timeout=timeout_sec) as resp:
-            page_url = resp.geturl()
-            body = resp.read().decode("utf-8", errors="replace")
-            status = getattr(resp, "status", 200)
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
-        if detect_bot_challenge(body, exc.code):
-            return {
-                "ok": False,
-                "needs_browser": True,
-                "message": "Protection anti-robot détectée : cliquez sur « Ouvrir Chrome » pour vous connecter en 5 secondes.",
-            }
-        return {
-            "ok": False,
-            "needs_browser": True,
-            "message": f"Page de connexion inaccessible (HTTP {exc.code}). Utilisez « Ouvrir Chrome ».",
-        }
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "ok": False,
-            "needs_browser": True,
-            "message": f"Impossible de joindre le site ({type(exc).__name__}).",
-        }
-
-    if detect_bot_challenge(body, status) or _has_captcha(body):
-        return {
-            "ok": False,
-            "needs_browser": True,
-            "message": "CAPTCHA / vérification détectée sur ce site : utilisez « Ouvrir Chrome » pour vous connecter manuellement.",
-        }
-
-    action_url, fields, email_field, password_field = _extract_login_form(body, page_url)
-    fields[email_field] = email
-    fields[password_field] = password
-
-    encoded = urllib.parse.urlencode(fields).encode("utf-8")
-    req = urllib.request.Request(
-        action_url,
-        data=encoded,
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Referer": page_url,
-        },
-        method="POST",
-    )
-
-    try:
-        with opener.open(req, timeout=timeout_sec) as post_resp:
-            final_url = post_resp.geturl()
-            post_body = post_resp.read().decode("utf-8", errors="replace")
-            post_status = getattr(post_resp, "status", 200)
-    except urllib.error.HTTPError as exc:
-        post_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
-        return {
-            "ok": False,
-            "needs_browser": True,
-            "message": f"Connexion refusée (HTTP {exc.code}). Vérifiez vos identifiants ou utilisez « Ouvrir Chrome ».",
-        }
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "ok": False,
-            "needs_browser": True,
-            "message": f"Erreur lors de l'envoi du formulaire ({type(exc).__name__}).",
-        }
-
-    # Wipe credentials from local dict immediately
-    fields.clear()
-
-    if detect_bot_challenge(post_body, post_status) or _has_captcha(post_body):
-        return {
-            "ok": False,
-            "needs_browser": True,
-            "message": "Vérification supplémentaire demandée : utilisez « Ouvrir Chrome » pour terminer la connexion.",
-        }
-
-    low_body = post_body.lower()
-    if any(m in low_body for m in LOGIN_FAIL_MARKERS):
-        return {
-            "ok": False,
-            "needs_browser": False,
-            "message": "Email ou mot de passe refusé par le fournisseur.",
-        }
-
-    cookies = [
-        {
-            "name": c.name,
-            "value": c.value,
-            "domain": c.domain,
-            "path": c.path,
-        }
-        for c in jar
-    ]
-
-    # Check if we left the login URL or got authenticated cookies
-    still_on_login = (
-        urllib.parse.urlparse(final_url).path.rstrip("/")
-        == urllib.parse.urlparse(login_url).path.rstrip("/")
-        and re.search(r'type=["\']password["\']', post_body, re.IGNORECASE) is not None
-    )
-
-    if not cookies or still_on_login:
-        return {
-            "ok": False,
-            "needs_browser": True,
-            "message": "Ce site nécessite une connexion via navigateur (JS/2FA) : cliquez sur « Ouvrir Chrome ».",
-        }
-
-    db.save_session_cookies(supplier["id"], cookies=cookies)
-    chk = _sync_verify_supplier_session(supplier, timeout_sec=6.0)
-    if chk.get("active"):
-        return {
-            "ok": True,
-            "status": "active",
-            "session_state": "active",
-            "cookies_saved": len(cookies),
-            "message": f"Connecté à {supplier['name']} — {chk.get('message')}",
-        }
-    return {
-        "ok": False,
-        "needs_browser": True,
-        "status": "expired",
-        "session_state": "expired",
-        "cookies_saved": len(cookies),
-        "message": f"Cookies enregistrés mais prix non accessibles ({chk.get('message')}). Utilisez « Ouvrir Chrome ».",
-    }
-
-
-async def login_with_credentials(
-    supplier: dict[str, Any],
-    email: str,
-    password: str,
-    timeout_sec: float = 10.0,
-) -> dict[str, Any]:
-    return await asyncio.to_thread(_sync_login_with_credentials, supplier, email, password, timeout_sec)
+_last_failed_renewal = None
 
 
 def _extract_mobilax_customer_id(payload: Any) -> int | None:
@@ -307,7 +84,9 @@ def _sync_refresh_mobilax_token(
     Serialized via _MOBILAX_REFRESH_LOCK because Mobilax rotates its single-use refreshToken
     on every exchange; double-checked locking ensures concurrent threads reuse the fresh JWT.
     """
-    with _MOBILAX_REFRESH_LOCK:
+    global _last_failed_renewal
+    epoch = db.supplier_traffic_state("mobilax")[1]
+    with supplier_scope("mobilax", "https://www.mobilax.fr", timeout_sec + 3, epoch), _MOBILAX_REFRESH_LOCK:
         bearer = db.get_session_bearer_info("mobilax")
         current_tok = str(bearer.get("token") or "").strip()
         # Double-check: a sibling thread may have already refreshed & saved a fresh token while we waited
@@ -317,7 +96,13 @@ def _sync_refresh_mobilax_token(
         refresh_tok = str(bearer.get("refresh_token") or "").strip()
         cookie_header = db.get_session_cookie_header("mobilax")
 
+        key = (db.session_file_for("mobilax"), epoch)
+        if _last_failed_renewal and _last_failed_renewal[0] == key and time.monotonic() < _last_failed_renewal[1]:
+            return {**bearer, "renewal_rejected": _last_failed_renewal[2]}
+        rejected = False
+
         def _exchange_refresh(rt: str) -> dict[str, Any] | None:
+            nonlocal rejected
             if not rt:
                 return None
             try:
@@ -334,6 +119,8 @@ def _sync_refresh_mobilax_token(
                     },
                     timeout=urllib3.Timeout(connect=3.0, read=timeout_sec, total=timeout_sec + 1.0),
                 )
+                if resp.status == 401:
+                    rejected = True
                 if resp.status == 200:
                     payload = json.loads(resp.data.decode("utf-8", errors="replace"))
                     new_token, new_refresh = _extract_mobilax_tokens_from_payload(payload)
@@ -344,7 +131,7 @@ def _sync_refresh_mobilax_token(
                             bearer_token=str(new_token),
                             refresh_token=str(new_refresh or rt),
                             customer_id=cid,
-                            merge_existing=True,
+                            merge_existing=True, expected_epoch=epoch,
                         )
                         return db.get_session_bearer_info("mobilax")
             except Exception:
@@ -370,6 +157,8 @@ def _sync_refresh_mobilax_token(
                     },
                     timeout=urllib3.Timeout(connect=3.0, read=timeout_sec, total=timeout_sec + 1.0),
                 )
+                if resp.status == 401:
+                    rejected = True
                 if resp.status == 200:
                     sess = json.loads(resp.data.decode("utf-8", errors="replace"))
                     new_tok, new_rt = _extract_mobilax_tokens_from_payload(sess)
@@ -380,7 +169,7 @@ def _sync_refresh_mobilax_token(
                             bearer_token=new_tok or None,
                             refresh_token=new_rt or None,
                             customer_id=cid,
-                            merge_existing=True,
+                            merge_existing=True, expected_epoch=epoch,
                         )
                         refreshed = db.get_session_bearer_info("mobilax")
                         if refreshed.get("token") and not refreshed.get("expired"):
@@ -393,7 +182,8 @@ def _sync_refresh_mobilax_token(
             except Exception:
                 pass
 
-        return db.get_session_bearer_info("mobilax")
+        _last_failed_renewal = (key, time.monotonic() + 60, rejected)
+        return {**db.get_session_bearer_info("mobilax"), "renewal_rejected": rejected}
 
 
 async def refresh_mobilax_token(
@@ -410,7 +200,7 @@ async def refresh_mobilax_token(
 
 
 def _build_verify_probe_url(supplier: dict[str, Any]) -> str:
-    """Choose a fast, honest probe URL guaranteed to return priced products when functional and 0 prices when logged out."""
+    """Choose the supplier-specific endpoint used to verify price access."""
     sid = supplier["id"]
     base = supplier["base_url"].rstrip("/")
     if sid == "deshgsm":
@@ -438,42 +228,50 @@ def _build_verify_probe_url(supplier: dict[str, Any]) -> str:
     )
 
 
-def _sync_verify_supplier_session(
+_CHECK_STATES = {"session_active": "active", "session_expired": "expired", "disconnected": "disconnected",
+                 "blocked": "paused", "session_error": "unverified"}
+
+
+def _http_status(code: int) -> str:
+    if code in (403, 429):
+        return "blocked"
+    return "session_expired" if code == 401 else "session_error"
+
+
+def _check_result(supplier, status, message, started, count=0):
+    if status == "session_expired" and not supplier.get("requires_auth", True):
+        status = "session_error"
+    return {"supplier_id": supplier["id"], "supplier_name": supplier["name"], "status": status,
+            "session_state": _CHECK_STATES[status], "active": status == "session_active",
+            "message": message, "priced_count": count, "latency_ms": int((time.monotonic() - started) * 1000)}
+
+
+def _probe_supplier(
     supplier: dict[str, Any],
     timeout_sec: float = 6.0,
 ) -> dict[str, Any]:
-    """Actively prove whether a supplier returns real numeric prices right now.
-
-    Zero-lie contract:
-      - GREEN (active=True, session_state='active') ONLY if HTTP 200, no bot challenge,
-        no login gate, AND >= 1 real numeric product price was parsed from the live response.
-      - RED (active=False, session_state='disconnected'|'expired') on missing auth, timeout,
-        network error, HTTP != 200, Cloudflare block, login gate, or 0 priced products.
-    """
+    """Read one supplier’s price evidence. The caller decides whether to persist it."""
     from backend.suppliers.parsers import parse_supplier_response
 
     sid = supplier["id"]
-    sname = supplier["name"]
+    started = time.monotonic()
+
+    def result(status, message, count=0):
+        return _check_result(supplier, status, message, started, count)
+
     requires_auth = bool(supplier.get("requires_auth", True))
     cookie_header = db.get_session_cookie_header(sid)
     extra_headers: dict[str, str] | None = None
     mobilax_token = ""
     mobilax_refreshed = False
 
+    if requires_auth and not cookie_header and sid != "mobilax" and db.has_saved_session(sid):
+        return result("session_expired", "Les cookies de cette session ont expiré.")
     if sid == "mobilax":
         bearer = db.get_session_bearer_info(sid)
         if not bearer:
             msg = "Non connecté (utilisez Connecter-Chrome-B2B.bat)"
-            db.update_supplier_runtime(sid, "disconnected", message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "disconnected",
-                "message": msg,
-                "latency_ms": 0,
-                "priced_count": 0,
-            }
+            return result("disconnected", msg)
         if (not bearer.get("token") or bearer.get("expired")) and bearer.get("has_refresh"):
             bearer = _sync_refresh_mobilax_token(timeout_sec=min(5.0, timeout_sec))
             mobilax_refreshed = True
@@ -481,17 +279,10 @@ def _sync_verify_supplier_session(
         token = str(bearer.get("token") or "")
         mobilax_token = token
         if not token or bearer.get("expired"):
-            msg = "Session Mobilax expirée — reconnectez-vous via Connecter-Chrome-B2B.bat"
-            db.update_supplier_runtime(sid, "session_expired", message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "expired",
-                "message": msg,
-                "latency_ms": 0,
-                "priced_count": 0,
-            }
+            if bearer.get("has_refresh") and not bearer.get("renewal_rejected"):
+                return result("session_error", "Renouvellement Mobilax indisponible. Session conservée.")
+            msg = "Session Mobilax expirée. Connectez votre compte."
+            return result("session_expired", msg)
         cid = bearer.get("customer_id")
         cid_param = f"&id_customer={cid}" if cid else ""
         probe_url = f"https://apiv2.mobilax.fr/v1.0/catalogs/web/products?search=iphone&id_lang=1{cid_param}&no_log=true&limit=3"
@@ -505,96 +296,33 @@ def _sync_verify_supplier_session(
     elif sid == "foneday" or supplier.get("platform") == "foneday":
         if requires_auth and not cookie_header:
             msg = "Non connecté"
-            db.update_supplier_runtime(sid, "disconnected", message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "disconnected",
-                "message": msg,
-                "latency_ms": 0,
-                "priced_count": 0,
-            }
+            return result("disconnected", msg)
         t0 = time.perf_counter()
         try:
-            _, f_items, f_auth, f_err = _sync_fetch_foneday("iphone 14", "ecran", cookie_header, timeout_sec)
+            f_status, f_items, f_auth, f_err = _sync_fetch_foneday("iphone 14", "ecran", cookie_header, timeout_sec)
         except urllib3.exceptions.TimeoutError:
-            elapsed = int((time.perf_counter() - t0) * 1000)
             msg = f"Délai dépassé ({int(timeout_sec)} s) — site trop lent ou bloqué"
-            db.update_supplier_runtime(sid, "session_error", elapsed, message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "expired",
-                "message": msg,
-                "latency_ms": elapsed,
-                "priced_count": 0,
-            }
+            return result("session_error", msg)
         except Exception as exc:  # noqa: BLE001
-            elapsed = int((time.perf_counter() - t0) * 1000)
             msg = f"Site injoignable ({type(exc).__name__})"
-            db.update_supplier_runtime(sid, "session_error", elapsed, message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "expired",
-                "message": msg,
-                "latency_ms": elapsed,
-                "priced_count": 0,
-            }
+            return result("session_error", msg)
 
         elapsed = int((time.perf_counter() - t0) * 1000)
-        if f_err == "cloudflare":
-            msg = "Bloqué Cloudflare / anti-robot (utilisez Chrome B2B ou import CSV)"
-            db.update_supplier_runtime(sid, "blocked", elapsed, message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "expired",
-                "message": msg,
-                "latency_ms": elapsed,
-                "priced_count": 0,
-            }
+        if f_status in (403, 429) or f_err == "cloudflare":
+            msg = "Accès temporairement suspendu par le fournisseur."
+            return result("blocked", msg)
         priced_items = [p for p in f_items if p.price_ht is not None]
-        if f_auth or not priced_items:
+        if not f_auth and not priced_items:
+            return result("session_error", f_err or "Aucun prix disponible pour vérifier la session.")
+        if f_auth:
             msg = f_err or "Session expirée (prix masqués sur Foneday — reconnectez-vous)"
-            db.update_supplier_runtime(sid, "session_expired", elapsed, message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "expired",
-                "message": msg,
-                "latency_ms": elapsed,
-                "priced_count": 0,
-            }
+            return result("session_expired", msg)
         msg = f"Session vérifiée · {len(priced_items)} prix lus ({elapsed} ms)"
-        db.update_supplier_runtime(sid, "session_active", elapsed, message=msg)
-        return {
-            "supplier_id": sid,
-            "supplier_name": sname,
-            "active": True,
-            "session_state": "active",
-            "message": msg,
-            "latency_ms": elapsed,
-            "priced_count": len(priced_items),
-        }
+        return result("session_active", msg, len(priced_items))
     elif sid == "tout_pour_phone":
         if requires_auth and not cookie_header:
             msg = "Non connecté (compte Pro Tout-Pour-Phone requis)"
-            db.update_supplier_runtime(sid, "disconnected", message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "disconnected",
-                "message": msg,
-                "latency_ms": 0,
-                "priced_count": 0,
-            }
+            return result("disconnected", msg)
         t0 = time.perf_counter()
         product_url = "https://www.tout-pour-phone.com/pieces-detachees-iphone-xs/11645-ecran-iphone-xs-3663484116451.html"
         public_ttc: float | None = 59.9
@@ -611,13 +339,17 @@ def _sync_verify_supplier_session(
                     "Referer": f"{base_origin}/",
                 },
             )
-            if df_st < 400 and not detect_bot_challenge(df_body, df_st):
+            if df_st in (403, 429) or detect_bot_challenge(df_body, df_st):
+                return result("blocked", "Requêtes en pause à la demande du fournisseur.")
+            if df_st < 400:
                 df_items, _ = parse_doofinder_json(df_body, supplier["base_url"])
                 for it in df_items:
                     if it.url:
                         product_url = it.url
                         public_ttc = it.price_ht
                         break
+        except SupplierPaused:
+            raise
         except Exception:
             pass
 
@@ -629,96 +361,32 @@ def _sync_verify_supplier_session(
                 TPP_HTML_HEADERS,
             )
         except urllib3.exceptions.TimeoutError:
-            elapsed = int((time.perf_counter() - t0) * 1000)
             msg = f"Délai dépassé ({int(timeout_sec)} s) — fiche produit lente ou bloquée"
-            db.update_supplier_runtime(sid, "session_error", elapsed, message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "expired",
-                "message": msg,
-                "latency_ms": elapsed,
-                "priced_count": 0,
-            }
+            return result("session_error", msg)
         except Exception as exc:  # noqa: BLE001
-            elapsed = int((time.perf_counter() - t0) * 1000)
             msg = f"Site injoignable ({type(exc).__name__})"
-            db.update_supplier_runtime(sid, "session_error", elapsed, message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "expired",
-                "message": msg,
-                "latency_ms": elapsed,
-                "priced_count": 0,
-            }
+            return result("session_error", msg)
 
         elapsed = int((time.perf_counter() - t0) * 1000)
         if detect_bot_challenge(body, status_code):
-            msg = "Bloqué Cloudflare sur les fiches Pro — reconnectez via Connecter-Chrome-B2B.bat"
-            db.update_supplier_runtime(sid, "blocked", elapsed, message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "expired",
-                "message": msg,
-                "latency_ms": elapsed,
-                "priced_count": 0,
-            }
+            msg = "Le fournisseur a suspendu les requêtes sur ses fiches Pro."
+            return result("blocked", msg)
         if status_code >= 400:
-            msg = f"Accès refusé / erreur fiche produit (HTTP {status_code})"
-            db.update_supplier_runtime(sid, "session_expired", elapsed, message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "expired",
-                "message": msg,
-                "latency_ms": elapsed,
-                "priced_count": 0,
-            }
+            return result(_http_status(status_code), f"Vérification suspendue (HTTP {status_code}).")
 
         tva_divisor = 1.0 + float(db.get_settings().get("tva_rate", "20")) / 100.0
         info = parse_tout_pour_phone_product_html(body, public_ttc=public_ttc, tva_divisor=tva_divisor)
         if info["is_pro"] and info["price_ht"] is not None:
             msg = f"Session Pro HT vérifiée · {info['price_ht']:.2f} € HT ({elapsed} ms)"
-            db.update_supplier_runtime(sid, "session_active", elapsed, message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": True,
-                "session_state": "active",
-                "message": msg,
-                "latency_ms": elapsed,
-                "priced_count": 1,
-            }
-        msg = "Session Pro expirée (tarif public affiché au lieu du tarif Pro HT) — reconnectez-vous"
-        db.update_supplier_runtime(sid, "session_expired", elapsed, message=msg)
-        return {
-            "supplier_id": sid,
-            "supplier_name": sname,
-            "active": False,
-            "session_state": "expired",
-            "message": msg,
-            "latency_ms": elapsed,
-            "priced_count": 0,
-        }
+            return result("session_active", msg, 1)
+        if info["price_ht"] is None and not detect_login_gate(body):
+            return result("session_error", "Aucun tarif lisible sur la fiche de vérification.")
+        msg = "Tarif invité affiché. Connectez votre compte professionnel."
+        return result("session_expired", msg)
     else:
         if requires_auth and not cookie_header:
             msg = "Non connecté"
-            db.update_supplier_runtime(sid, "disconnected", message=msg)
-            return {
-                "supplier_id": sid,
-                "supplier_name": sname,
-                "active": False,
-                "session_state": "disconnected",
-                "message": msg,
-                "latency_ms": 0,
-                "priced_count": 0,
-            }
+            return result("disconnected", msg)
         probe_url = _build_verify_probe_url(supplier)
         if supplier.get("platform") == "doofinder" or "doofinder.com" in probe_url:
             base_origin = supplier["base_url"].rstrip("/")
@@ -741,31 +409,11 @@ def _sync_verify_supplier_session(
     try:
         status_code, ct, body = _sync_http_get(probe_url, cookie_header, timeout_sec, extra_headers)
     except urllib3.exceptions.TimeoutError:
-        elapsed = int((time.perf_counter() - t0) * 1000)
         msg = f"Délai dépassé ({int(timeout_sec)} s) — site trop lent ou bloqué"
-        db.update_supplier_runtime(sid, "session_error", elapsed, message=msg)
-        return {
-            "supplier_id": sid,
-            "supplier_name": sname,
-            "active": False,
-            "session_state": "expired",
-            "message": msg,
-            "latency_ms": elapsed,
-            "priced_count": 0,
-        }
+        return result("session_error", msg)
     except Exception as exc:  # noqa: BLE001
-        elapsed = int((time.perf_counter() - t0) * 1000)
         msg = f"Site injoignable ({type(exc).__name__})"
-        db.update_supplier_runtime(sid, "session_error", elapsed, message=msg)
-        return {
-            "supplier_id": sid,
-            "supplier_name": sname,
-            "active": False,
-            "session_state": "expired",
-            "message": msg,
-            "latency_ms": elapsed,
-            "priced_count": 0,
-        }
+        return result("session_error", msg)
 
     # If Mobilax rejected the probe with HTTP 401, silently refresh the JWT once and retry
     if sid == "mobilax" and status_code == 401 and not mobilax_refreshed:
@@ -783,48 +431,23 @@ def _sync_verify_supplier_session(
             try:
                 status_code, ct, body = _sync_http_get(probe_url, cookie_header, timeout_sec, extra_headers)
             except Exception:
-                pass
+                return result("session_error", "Vérification du renouvellement indisponible.")
+        elif new_b.get("has_refresh") and not new_b.get("renewal_rejected"):
+            return result("session_error", "Renouvellement Mobilax indisponible.")
 
     elapsed = int((time.perf_counter() - t0) * 1000)
 
     if detect_bot_challenge(body, status_code):
-        msg = "Bloqué Cloudflare / anti-robot (utilisez Chrome B2B ou import CSV)"
-        db.update_supplier_runtime(sid, "blocked", elapsed, message=msg)
-        return {
-            "supplier_id": sid,
-            "supplier_name": sname,
-            "active": False,
-            "session_state": "expired",
-            "message": msg,
-            "latency_ms": elapsed,
-            "priced_count": 0,
-        }
+        msg = "Accès temporairement suspendu par le fournisseur."
+        return result("blocked", msg)
 
-    if status_code in (401, 403):
-        msg = f"Accès refusé (HTTP {status_code}) — reconnectez-vous"
-        db.update_supplier_runtime(sid, "session_expired", elapsed, message=msg)
-        return {
-            "supplier_id": sid,
-            "supplier_name": sname,
-            "active": False,
-            "session_state": "expired",
-            "message": msg,
-            "latency_ms": elapsed,
-            "priced_count": 0,
-        }
+    if status_code in (401, 403, 429):
+        msg = f"Vérification refusée par le fournisseur (HTTP {status_code})."
+        return result(_http_status(status_code), msg)
 
     if status_code >= 400:
         msg = f"Erreur serveur fournisseur (HTTP {status_code})"
-        db.update_supplier_runtime(sid, "session_error", elapsed, message=msg)
-        return {
-            "supplier_id": sid,
-            "supplier_name": sname,
-            "active": False,
-            "session_state": "expired",
-            "message": msg,
-            "latency_ms": elapsed,
-            "priced_count": 0,
-        }
+        return result("session_error", msg)
 
     items, auth_needed = parse_supplier_response(
         supplier.get("platform", "generic"),
@@ -838,88 +461,137 @@ def _sync_verify_supplier_session(
         if auth_needed or detect_login_gate(body):
             msg = "Session expirée (prix masqués — connexion requise)"
         else:
-            msg = "Session invalide (0 prix retourné sur le test live)"
-        db.update_supplier_runtime(sid, "session_expired", elapsed, message=msg)
-        return {
-            "supplier_id": sid,
-            "supplier_name": sname,
-            "active": False,
-            "session_state": "expired",
-            "message": msg,
-            "latency_ms": elapsed,
-            "priced_count": 0,
-        }
+            return result("session_error", "Aucun prix disponible sur la page de vérification.")
+        return result("session_expired", msg)
 
-    is_public_only = (not requires_auth) and (not cookie_header)
+    is_public_only = not requires_auth
     label = "Prix publics vérifiés" if is_public_only else "Session vérifiée"
     msg = f"{label} · {len(priced_items)} prix lus ({elapsed} ms)"
-    db.update_supplier_runtime(sid, "session_active", elapsed, message=msg)
-    return {
-        "supplier_id": sid,
-        "supplier_name": sname,
-        "active": True,
-        "session_state": "active",
-        "message": msg,
-        "latency_ms": elapsed,
-        "priced_count": len(priced_items),
-    }
+    return result("session_active", msg, len(priced_items))
 
 
-async def verify_supplier_session(
-    supplier: dict[str, Any],
-    timeout_sec: float = 6.0,
-) -> dict[str, Any]:
-    """Async wrapper around strict live supplier session verification."""
+def _sync_verify_supplier_session(supplier, timeout_sec=6.0, *, persist=True):
     sid = supplier["id"]
-    sname = supplier["name"]
-    t0 = time.perf_counter()
+    started = time.monotonic()
+    with supplier_scope(sid, supplier["base_url"], timeout_sec + 3, supplier.get("session_epoch", 0)):
+        if db.supplier_pause_until(sid) > time.time():
+            return _check_result(supplier, "blocked", "Requêtes en pause à la demande du fournisseur.", started)
+        try:
+            check = _probe_supplier(supplier, timeout_sec)
+        except Exception:
+            check = _check_result(supplier, "session_error", "Vérification temporairement indisponible.", started)
+        if db.supplier_pause_until(sid) > time.time() or check["status"] == "blocked":
+            if db.supplier_pause_until(sid) <= time.time():
+                db.pause_supplier(sid, retry_time(None, time.time()))
+            check = _check_result(supplier, "blocked", "Requêtes en pause à la demande du fournisseur.", started)
+        if persist:
+            db.update_supplier_runtime(sid, check["status"], check["latency_ms"], check["message"],
+                                       session_epoch=supplier.get("session_epoch"))
+        return check
+
+
+# Manual checks from several tabs share the same probe. Cancelling one HTTP client
+# leaves the shared worker running so another tab cannot start a second probe.
+_checks = {}
+
+
+async def verify_supplier_session(supplier, timeout_sec=6.0):
+    sid = supplier["id"]
+    key = (asyncio.get_running_loop(), sid, supplier.get("session_epoch", 0))
+    if supplier.get("session_state") == "paused":
+        return _check_result(supplier, "blocked", "Requêtes en pause à la demande du fournisseur.", time.monotonic())
+    task = _checks.get(key)
+    if task is None:
+        if (time.time() - (supplier.get("last_checked_at") or 0) < 60
+                and _CHECK_STATES.get(supplier.get("last_status")) == supplier.get("session_state")
+                and supplier.get("last_status") in _CHECK_STATES):
+            status = supplier["last_status"]
+            result = _check_result(supplier, status, supplier["last_message"], time.monotonic())
+            result.update(cached=True, priced_count=None)
+            return result
+        task = asyncio.create_task(asyncio.to_thread(_sync_verify_supplier_session, supplier, timeout_sec))
+        _checks[key] = task
+        task.add_done_callback(lambda _: _checks.pop(key, None))
+    return await asyncio.shield(task)
+
+
+_onboarding_locks = defaultdict(threading.Lock)
+_recent_imports = {}
+
+
+def onboard_session(supplier, **fields):
+    sid = supplier["id"]
+    if db.supplier_pause_until(sid) > time.time():
+        return {"ok": False, "active": False, "saved": False, "session_state": "paused",
+                "message": "Connexion en pause à la demande du fournisseur."}
+    lock = _onboarding_locks[sid]
+    if not lock.acquire(blocking=False):
+        return {"ok": False, "active": False, "saved": False,
+                "message": "Une vérification de connexion est déjà en cours."}
     try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(_sync_verify_supplier_session, supplier, timeout_sec),
-            timeout=timeout_sec + 4.0,
-        )
-    except asyncio.TimeoutError:
-        elapsed = int((time.perf_counter() - t0) * 1000)
-        msg = f"Délai dépassé ({int(timeout_sec)} s) — site trop lent ou bloqué"
-        db.update_supplier_runtime(sid, "session_error", elapsed, message=msg)
-        return {
-            "supplier_id": sid,
-            "supplier_name": sname,
-            "active": False,
-            "session_state": "expired",
-            "message": msg,
-            "latency_ms": elapsed,
-            "priced_count": 0,
-        }
+        previous = db.has_saved_session(sid)
+        if fields.get("cookies") is not None:
+            fields["cookies"] = _filter_supplier_cookies(fields["cookies"], supplier["base_url"], allow_unscoped=True)
+        if fields.get("cookie_header") is not None:
+            header = fields["cookie_header"]
+            if not header.isascii() or re.search(r"[\x00-\x1f\x7f]", header) or not (
+                (sid == "mobilax" and db._find_jwt_in_text(header))
+                or all(re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+=[^;]*", part.strip())
+                       for part in header.split(";") if part.strip()) and "=" in header
+            ):
+                raise ValueError("En-tête Cookie invalide.")
+        with db.candidate_session(sid) as candidate:
+            db.save_session_cookies(sid, **fields)
+            if not db.has_saved_session(sid):
+                raise ValueError("Aucune donnée de session valide pour ce fournisseur.")
+            signature = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).digest()
+            key = (db.DB_PATH, sid)
+            recent = _recent_imports.get(key)
+            if (recent and recent[:2] == (supplier["session_epoch"], signature) and time.monotonic() < recent[2]
+                    and (not recent[3]["saved"] or recent[3]["session_state"] == supplier.get("session_state"))):
+                return {**recent[3], "cached": True}
+            check = _sync_verify_supplier_session(supplier, 6, persist=False)
+            saved = False
+            if check["active"] or (not previous and check["session_state"] in ("paused", "unverified")):
+                saved = db.install_session(sid, candidate, supplier["session_epoch"], check["status"], check["message"])
+                if not saved:
+                    return {"ok": False, "active": False, "saved": False, "message": "Connexion annulée ou remplacée."}
+            if not saved and previous:
+                check["message"] += " La session déjà enregistrée est conservée."
+            if saved and not check["active"]:
+                check["message"] += " Session enregistrée pour une vérification ultérieure."
+        response = {**check, "ok": saved and check["active"], "active": saved and check["active"],
+                    "saved": saved, "has_session": db.has_saved_session(sid)}
+        _recent_imports[key] = (supplier["session_epoch"] + int(saved), signature, time.monotonic() + 60, response)
+        return response
+    finally:
+        lock.release()
 
 
-def _root_domain(url: str) -> str:
-    host = (urllib.parse.urlparse(url).hostname or "").lower().strip(".")
-    parts = host.split(".")
-    if len(parts) >= 2:
-        return ".".join(parts[-2:])
-    return host
-
-
-def _filter_supplier_cookies(cookies: list[dict[str, Any]], base_url: str) -> list[dict[str, Any]]:
-    root = _root_domain(base_url)
-    if not root:
-        return cookies
-    kept = [
-        c
-        for c in cookies
-        if (str(c.get("domain") or "").lower().lstrip(".").endswith(root))
-    ]
-    return kept or cookies
+def _filter_supplier_cookies(cookies, base_url, *, allow_unscoped=False):
+    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    kept = []
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        domain = str(cookie.get("domain") or "").lower().lstrip(".")
+        if domain not in (host, host.removeprefix("www.")) and (domain or not allow_unscoped):
+            continue
+        name, value = cookie.get("name"), cookie.get("value")
+        if (isinstance(name, str) and re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+                and isinstance(cookie.get("path", "/"), str) and isinstance(value, str) and (not value or value.isascii())
+                and not re.search(r"[;\x00-\x1f\x7f]", value)):
+            kept.append(cookie)
+    return kept
 
 
 def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
     """Launch the shop PC's existing Chrome/Edge (or Playwright Chromium) so the user logs in once easily."""
+    if db.supplier_pause_until(supplier["id"]) > time.time():
+        return {"ok": False, "session_state": "paused", "message": "Connexion en pause à la demande du fournisseur."}
     if os.name == "nt" and os.environ.get("STATION_M_SERVICE") == "1":
-        raise RuntimeError(
-            "En mode Service Windows, lancez « Connecter-Chrome-B2B.bat » dans le dossier Station M "
-            "pour ouvrir Chrome sur votre bureau (ou collez vos cookies via l'onglet « Session Chrome existante »)."
-        )
+        return {"ok": False, "message": "Sur le poste de la boutique, lancez Connecter-Chrome-B2B.bat "
+                                        "ou utilisez « Session Chrome existante »."}
 
     from playwright.sync_api import sync_playwright
 
@@ -954,11 +626,13 @@ def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
         context = browser.new_context(locale="fr-FR")
         page = context.new_page()
 
-        # Capture any outgoing Authorization: Bearer <jwt> header and id_customer query param (e.g. Mobilax apiv2.mobilax.fr)
+        # Only Mobilax uses API credentials in its existing connector.
         def _on_request(req: Any) -> None:
             nonlocal captured_bearer, captured_customer_id
             try:
                 req_url = str(req.url or "")
+                if urllib.parse.urlsplit(req_url).hostname != "apiv2.mobilax.fr":
+                    return
                 if "apiv2.mobilax.fr" in req_url.lower():
                     qs = urllib.parse.parse_qs(urllib.parse.urlparse(req_url).query)
                     for qk in ("id_customer", "customer_id"):
@@ -980,6 +654,8 @@ def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
             nonlocal captured_bearer, captured_refresh, captured_customer_id
             try:
                 url_low = str(resp.url or "").lower()
+                if urllib.parse.urlsplit(url_low).hostname not in ("www.mobilax.fr", "apiv2.mobilax.fr"):
+                    return
                 if not any(k in url_low for k in ("apiv2.mobilax.fr", "/api/auth/", "refresh-token", "/login")):
                     return
                 if int(resp.status or 0) != 200:
@@ -999,68 +675,33 @@ def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
             except Exception:
                 pass
 
-        page.on("request", _on_request)
-        page.on("response", _on_response)
-        page.goto(login_url, timeout=30000)
+        def check_navigation(response):
+            if (response.request.is_navigation_request() and response.frame == page.main_frame
+                    and urllib.parse.urlsplit(response.url).netloc == urllib.parse.urlsplit(base_url).netloc):
+                retry = response.headers.get("retry-after")
+                if response.status in (403, 429) or (response.status == 503 and retry):
+                    db.pause_supplier(supplier["id"], retry_time(retry, time.time()))
+
+        if supplier["id"] == "mobilax":
+            page.on("request", _on_request)
+            page.on("response", _on_response)
+        page.on("response", check_navigation)
+        page.goto(login_url, wait_until="commit", timeout=30000)
 
         def _capture() -> None:
-            nonlocal cookies, captured_bearer, captured_refresh
+            nonlocal cookies
             try:
                 c = context.cookies()
                 filtered = _filter_supplier_cookies(c, base_url)
                 if filtered:
                     cookies = filtered
-                    if not captured_refresh:
-                        for ck in filtered:
-                            cname = str(ck.get("name") or "").lower()
-                            cval = str(ck.get("value") or "").strip()
-                            if "refresh" in cname and len(cval) >= 12:
-                                captured_refresh = cval
-                                break
-            except Exception:
-                pass
-            try:
-                tok_data = page.evaluate(
-                    """() => {
-                        const ls = window.localStorage || {};
-                        const ss = window.sessionStorage || {};
-                        let extraRefresh = '';
-                        for (const store of [ls, ss]) {
-                            for (const k of Object.keys(store)) {
-                                if (k.toLowerCase().includes('refresh') && store[k]) {
-                                    extraRefresh = String(store[k]);
-                                    break;
-                                }
-                            }
-                            if (extraRefresh) break;
-                        }
-                        return {
-                            mobi_token: ls.getItem ? (ls.getItem('web_mobi_token') || '') : '',
-                            mobi_refresh: (ls.getItem ? (ls.getItem('web_mobi_refresh_token') || '') : '') || extraRefresh,
-                            all_vals: [...Object.values(ls), ...Object.values(ss)].join(' ')
-                        };
-                    }"""
-                )
-                if isinstance(tok_data, dict):
-                    mt = str(tok_data.get("mobi_token") or "").strip()
-                    mr = str(tok_data.get("mobi_refresh") or "").strip()
-                    if mt:
-                        jwt_val = db._find_jwt_in_text(mt)
-                        if jwt_val:
-                            captured_bearer = jwt_val
-                    if mr:
-                        captured_refresh = mr
-                    if not captured_bearer:
-                        jwt_val = db._find_jwt_in_text(str(tok_data.get("all_vals") or ""))
-                        if jwt_val:
-                            captured_bearer = jwt_val
             except Exception:
                 pass
 
         page.on("load", lambda _p: _capture())
 
-        # Continuously capture cookies, Bearer JWTs & refresh tokens before window close
-        deadline = time.monotonic() + 300.0
+        # Read the local browser context while the user completes sign-in.
+        deadline = time.monotonic() + 600.0
         try:
             while time.monotonic() < deadline:
                 if page.is_closed() or not browser.is_connected():
@@ -1077,43 +718,12 @@ def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
             except Exception:
                 pass
 
+    if time.monotonic() >= deadline:
+        return {"ok": False, "saved": False, "message": "Délai de connexion écoulé. Vous pouvez rouvrir Chrome."}
     if cookies or captured_bearer or captured_refresh:
-        db.save_session_cookies(
-            supplier["id"],
-            cookies=cookies or None,
-            bearer_token=captured_bearer or None,
-            refresh_token=captured_refresh or None,
-            customer_id=captured_customer_id,
-        )
-        extras = []
-        if captured_bearer:
-            extras.append("token JWT")
-        if captured_refresh:
-            extras.append("auto-refresh")
-        if captured_customer_id is not None:
-            extras.append(f"id_customer #{captured_customer_id}")
-        extra_txt = (" + " + " + ".join(extras)) if extras else ""
-        # Zéro mensonge : on ne passe au vert qu'après une recherche live qui renvoie de vrais prix.
-        chk = _sync_verify_supplier_session(supplier, 8.0)
-        if chk.get("active"):
-            return {
-                "ok": True,
-                "cookies_saved": len(cookies),
-                "session_state": "active",
-                "message": (
-                    f"Session {supplier['name']} vérifiée en live ({len(cookies)} cookies{extra_txt}) — "
-                    f"{chk.get('message', 'prix reçus')}"
-                ),
-            }
-        return {
-            "ok": False,
-            "cookies_saved": len(cookies),
-            "session_state": chk.get("session_state", "expired"),
-            "message": (
-                f"Cookies {supplier['name']} enregistrés ({len(cookies)}{extra_txt}) mais la vérification live a échoué : "
-                f"{chk.get('message', 'aucun prix renvoyé')}. Reconnectez-vous puis fermez la fenêtre une fois sur votre compte."
-            ),
-        }
+        result = onboard_session(supplier, cookies=cookies or None, bearer_token=captured_bearer or None,
+                                 refresh_token=captured_refresh or None, customer_id=captured_customer_id)
+        return {**result, "cookies_saved": len(cookies) if result["saved"] else 0}
 
     return {
         "ok": False,
@@ -1123,15 +733,26 @@ def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_browser_logins = {}
+
+
 async def launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
-    if os.name != "nt" and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+    if db.supplier_pause_until(supplier["id"]) > time.time():
+        return {"ok": False, "session_state": "paused", "message": "Connexion en pause à la demande du fournisseur."}
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         return {
             "ok": False,
             "needs_cookie_paste": True,
             "message": (
                 "Aucun écran graphique local détecté sur cette machine. "
                 "Sur votre PC/Mac de boutique, ce bouton ouvre directement votre Chrome pour vous connecter ; "
-                "sinon utilisez la connexion rapide ou collez vos cookies Chrome."
+                "utilisez l’onglet « Session Chrome existante » pour importer votre session."
             ),
         }
-    return await asyncio.to_thread(_sync_launch_chrome_login, supplier)
+    sid = supplier["id"]
+    if sid in _browser_logins:
+        return {"ok": False, "message": "Une fenêtre de connexion est déjà ouverte pour ce fournisseur."}
+    task = asyncio.create_task(asyncio.to_thread(_sync_launch_chrome_login, supplier))
+    _browser_logins[sid] = task
+    task.add_done_callback(lambda _: _browser_logins.pop(sid, None))
+    return await asyncio.shield(task)

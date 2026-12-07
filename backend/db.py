@@ -6,14 +6,21 @@ cached supplier prices, and recent counter search history.
 
 from __future__ import annotations
 
+from email.utils import parsedate_to_datetime
+from http.cookies import CookieError, SimpleCookie
 import json
 import os
 import sqlite3
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlsplit
+
+from backend.classifier import MIN_PART_PRICE_HT, ParsedQuery, is_plausible_part_price, title_matches_query
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("REPAIR_PRICE_DATA_DIR", str(BASE_DIR / "data")))
@@ -549,8 +556,8 @@ def init_db(db_path: Path | None = None) -> None:
                 updated_at REAL NOT NULL
             );
 
-            CREATE INDEX IF NOT EXISTS idx_catalog_supplier
-                ON catalog_items (supplier_id);
+            CREATE INDEX IF NOT EXISTS idx_catalog_supplier_price
+                ON catalog_items (supplier_id, price_ht);
 
             CREATE TABLE IF NOT EXISTS search_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -617,12 +624,13 @@ def init_db(db_path: Path | None = None) -> None:
         )
 
         # Safe incremental column migration for existing shop SQLite databases
-        try:
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(suppliers)").fetchall()}
-            if "last_message" not in cols:
-                conn.execute("ALTER TABLE suppliers ADD COLUMN last_message TEXT NOT NULL DEFAULT ''")
-        except Exception:
-            pass
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(suppliers)").fetchall()}
+        if "pause_until" not in cols:
+            conn.execute("ALTER TABLE suppliers ADD COLUMN pause_until REAL NOT NULL DEFAULT 0")
+        if "session_epoch" not in cols:
+            conn.execute("ALTER TABLE suppliers ADD COLUMN session_epoch INTEGER NOT NULL DEFAULT 0")
+        if "last_message" not in cols:
+            conn.execute("ALTER TABLE suppliers ADD COLUMN last_message TEXT NOT NULL DEFAULT ''")
 
         # Seed settings
         for k, v in DEFAULT_SETTINGS.items():
@@ -720,7 +728,64 @@ def update_settings(updates: dict[str, Any], db_path: Path | None = None) -> dic
     return get_settings(db_path)
 
 
+_candidate_session: ContextVar[tuple[str, Path] | None] = ContextVar("candidate_session", default=None)
+
+
+@contextmanager
+def candidate_session(supplier_id: str) -> Iterator[Path]:
+    """Isolate an onboarding attempt from concurrent searches and the installed session."""
+    ensure_dirs()
+    with tempfile.TemporaryDirectory(dir=SESSIONS_DIR) as directory:
+        path = Path(directory) / "candidate.json"
+        token = _candidate_session.set((supplier_id, path))
+        try:
+            yield path
+        finally:
+            _candidate_session.reset(token)
+
+
+def install_session(supplier_id: str, candidate: Path, epoch: int, status: str, message: str) -> bool:
+    with get_conn() as conn:
+        changed = conn.execute(
+            "UPDATE suppliers SET session_epoch=session_epoch+1, last_status=?, last_message=?, last_checked_at=? "
+            "WHERE id=? AND session_epoch=?",
+            (status, message, time.time(), supplier_id, epoch),
+        ).rowcount
+        if changed:
+            os.replace(candidate, _installed_session_file(supplier_id))
+    return bool(changed)
+
+
+def disconnect_session(supplier_id: str) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE suppliers SET session_epoch=session_epoch+1, last_status='disconnected', "
+                     "last_message='Session déconnectée', last_checked_at=? WHERE id=?", (time.time(), supplier_id))
+        clear_session_cookies(supplier_id)
+
+
+def supplier_traffic_state(supplier_id: str) -> tuple[float, int]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT pause_until, session_epoch FROM suppliers WHERE id=?", (supplier_id,)).fetchone()
+    return (row[0], row[1]) if row else (0.0, -1)
+
+
+def supplier_pause_until(supplier_id: str) -> float:
+    return supplier_traffic_state(supplier_id)[0]
+
+
+def pause_supplier(supplier_id: str, until: float) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE suppliers SET pause_until=MAX(pause_until, ?) WHERE id=?", (until, supplier_id))
+
+
 def session_file_for(supplier_id: str) -> Path:
+    candidate = _candidate_session.get()
+    if candidate and candidate[0] == supplier_id:
+        return candidate[1]
+    return _installed_session_file(supplier_id)
+
+
+def _installed_session_file(supplier_id: str) -> Path:
     safe = "".join(c for c in supplier_id if c.isalnum() or c in ("_", "-"))
     return SESSIONS_DIR / f"{safe}.json"
 
@@ -731,29 +796,101 @@ def has_saved_session(supplier_id: str) -> bool:
         return False
     try:
         data = json.loads(sf.read_text(encoding="utf-8"))
-        return bool(data.get("cookie_header") or data.get("cookies") or data.get("bearer_token"))
+        return bool(data.get("cookie_header") or data.get("cookies") or data.get("bearer_token") or data.get("refresh_token"))
     except (OSError, json.JSONDecodeError):
         return False
 
 
-def get_session_cookie_header(supplier_id: str) -> str:
-    sf = session_file_for(supplier_id)
-    if not sf.exists():
-        return ""
+def _session_cookies(data: dict[str, Any]) -> list[dict[str, Any]]:
+    if data.get("cookie_header"):
+        pairs = (part.strip().partition("=") for part in data["cookie_header"].split(";"))
+        return [{"name": name, "value": value} for name, sep, value in pairs if sep and name]
+    cookies = data.get("cookies") or []
+    return [c for c in cookies if isinstance(c, dict) and isinstance(c.get("name"), str)
+            and c["name"] and isinstance(c.get("value"), str)]
+
+
+def _cookie_matches(cookie, target, now):
     try:
-        data = json.loads(sf.read_text(encoding="utf-8"))
-        if data.get("cookie_header"):
-            return str(data["cookie_header"]).strip()
-        cookies = data.get("cookies") or []
-        if isinstance(cookies, list):
-            parts = []
-            for c in cookies:
-                if isinstance(c, dict) and c.get("name") and c.get("value") is not None:
-                    parts.append(f"{c['name']}={c['value']}")
-            return "; ".join(parts)
-    except (OSError, json.JSONDecodeError):
+        expiry = float(cookie.get("expires", cookie.get("expirationDate", -1)))
+    except (ValueError, TypeError):
+        return False
+    if 0 <= expiry <= now:
+        return False
+    if target is None:
+        return True
+    domain = str(cookie.get("domain") or "").lower().lstrip(".")
+    host = target.hostname or ""
+    if domain and host != domain and (cookie.get("hostOnly") or not host.endswith("." + domain)):
+        return False
+    path = cookie.get("path") or "/"
+    if not isinstance(path, str):
+        return False
+    request_path = target.path or "/"
+    return (not cookie.get("secure") or target.scheme == "https") and (
+        request_path == path or request_path.startswith(path.rstrip("/") + "/")
+    )
+
+
+def get_session_cookie_header(supplier_id: str, url: str | None = None) -> str:
+    try:
+        data = json.loads(session_file_for(supplier_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return ""
-    return ""
+    target = urlsplit(url) if url else None
+    now = time.time()
+    cookies = [c for c in _session_cookies(data) if _cookie_matches(c, target, now)]
+    cookies.sort(key=lambda c: len(c.get("path") or "/"), reverse=True)
+    return "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+
+
+def apply_cookie_renewals(supplier_id, url, sent, set_cookies, epoch):
+    """Apply supplier-issued replacements to the matching cookies used on this request."""
+    target = urlsplit(url)
+    sent_pairs = {part.strip() for part in sent.split(";")}
+    updates = []
+    for line in set_cookies:
+        try:
+            jar = SimpleCookie()
+            jar.load(line)
+            for name, morsel in jar.items():
+                domain = morsel["domain"].lower().lstrip(".")
+                if domain and domain not in (target.hostname, (target.hostname or "").removeprefix("www.")):
+                    continue
+                expires = -1
+                if morsel["max-age"]:
+                    expires = max(0, time.time() + int(morsel["max-age"]))
+                elif morsel["expires"]:
+                    expires = parsedate_to_datetime(morsel["expires"]).timestamp()
+                path = morsel["path"] or target.path.rpartition("/")[0] or "/"
+                updates.append((name, morsel.value, path, expires, bool(morsel["secure"])))
+        except (CookieError, ValueError, TypeError, OverflowError):
+            continue
+    if not updates:
+        return
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT session_epoch FROM suppliers WHERE id=?", (supplier_id,)).fetchone()
+        if not row or row[0] != epoch:
+            return
+        path = session_file_for(supplier_id)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        cookies = _session_cookies(data)
+        changed = False
+        for name, value, scope, expires, secure in updates:
+            for cookie in cookies:
+                if (cookie["name"] != name or f"{name}={cookie['value']}" not in sent_pairs
+                        or (cookie.get("path") or "/") != scope or not _cookie_matches(cookie, target, time.time())):
+                    continue
+                cookie.update(value=value, expires=expires, secure=secure)
+                changed = True
+        if changed:
+            data.pop("cookie_header", None)
+            data["cookies"] = cookies
+            _write_session_file(path, data)
 
 
 def _decode_jwt_payload(token: str) -> dict[str, Any]:
@@ -831,7 +968,7 @@ def get_session_bearer_info(supplier_id: str) -> dict[str, Any]:
         token = _find_jwt_in_text(str(data["bearer_token"]))
     if not token and data.get("cookies"):
         for c in data["cookies"]:
-            if isinstance(c, dict) and c.get("value"):
+            if isinstance(c, dict) and c.get("value") and _cookie_matches(c, None, time.time()):
                 found = _find_jwt_in_text(str(c["value"]))
                 if found:
                     token = found
@@ -840,7 +977,7 @@ def get_session_bearer_info(supplier_id: str) -> dict[str, Any]:
         token = _find_jwt_in_text(str(data["cookie_header"]))
 
     refresh_token = str(data.get("refresh_token") or "").strip()
-    has_cookies = bool(data.get("cookies") or data.get("cookie_header"))
+    has_cookies = any(_cookie_matches(c, None, time.time()) for c in _session_cookies(data))
 
     if not token and not refresh_token and not has_cookies:
         return {}
@@ -868,17 +1005,11 @@ def save_session_cookies(
     refresh_token: str | None = None,
     customer_id: int | str | None = None,
     merge_existing: bool = False,
+    expected_epoch: int | None = None,
 ) -> None:
     ensure_dirs()
     sf = session_file_for(supplier_id)
     payload: dict[str, Any] = {}
-    if merge_existing and sf.exists():
-        try:
-            existing = json.loads(sf.read_text(encoding="utf-8"))
-            if isinstance(existing, dict):
-                payload.update(existing)
-        except (OSError, json.JSONDecodeError):
-            pass
     payload["saved_at"] = time.time()
     if cookie_header:
         stripped = cookie_header.strip()
@@ -904,11 +1035,34 @@ def save_session_cookies(
     parsed_cid = _parse_positive_int_id(customer_id)
     if parsed_cid is not None:
         payload["customer_id"] = parsed_cid
-    sf.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    def write():
+        values = {}
+        if merge_existing and sf.exists():
+            try:
+                values = json.loads(sf.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        values.update(payload)
+        _write_session_file(sf, values)
+
+    if expected_epoch is None or _candidate_session.get() is not None:
+        write()
+    else:
+        with get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT session_epoch FROM suppliers WHERE id=?", (supplier_id,)).fetchone()
+            if row and row[0] == expected_epoch:
+                write()
+
+
+def _write_session_file(path: Path, payload: dict[str, Any]) -> None:
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
     try:
-        os.chmod(sf, 0o600)
-    except OSError:
-        pass
+        with tmp:
+            json.dump(payload, tmp)
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def clear_session_cookies(supplier_id: str) -> None:
@@ -938,8 +1092,12 @@ def list_suppliers(db_path: Path | None = None) -> list[dict[str, Any]]:
             d["last_message"] = str(d.get("last_message") or "")
             last_st = str(d.get("last_status") or "")
 
-            if d["requires_auth"] and not d["has_session"]:
+            if d["pause_until"] > time.time():
+                d["session_state"] = "paused"
+            elif d["requires_auth"] and not d["has_session"]:
                 d["session_state"] = "disconnected"
+            elif d["requires_auth"] and d["id"] != "mobilax" and not get_session_cookie_header(d["id"]):
+                d["session_state"] = "expired"
             elif last_st in ("session_active", "ok"):
                 if d["id"] == "mobilax":
                     b = get_session_bearer_info("mobilax")
@@ -949,7 +1107,7 @@ def list_suppliers(db_path: Path | None = None) -> list[dict[str, Any]]:
                         d["session_state"] = "active"
                 else:
                     d["session_state"] = "active"
-            elif last_st in ("session_expired", "auth_required", "blocked", "session_error", "timeout", "error"):
+            elif d["requires_auth"] and last_st in ("session_expired", "auth_required"):
                 d["session_state"] = "expired"
             else:
                 # Never live-verified yet (e.g. freshly saved cookies or public supplier before startup probe)
@@ -968,6 +1126,14 @@ def get_supplier(supplier_id: str, db_path: Path | None = None) -> dict[str, Any
 
 def upsert_supplier(data: dict[str, Any], db_path: Path | None = None) -> dict[str, Any]:
     with get_conn(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        old = conn.execute("SELECT base_url FROM suppliers WHERE id=?", (data["id"],)).fetchone()
+        if old:
+            old_url, new_url = urlsplit(old[0]), urlsplit(data["base_url"])
+            if (old_url.scheme, old_url.netloc.lower()) != (new_url.scheme, new_url.netloc.lower()):
+                conn.execute("UPDATE suppliers SET session_epoch=session_epoch+1, last_status='disconnected', "
+                             "last_message='', last_checked_at=NULL WHERE id=?", (data["id"],))
+                clear_session_cookies(data["id"])
         conn.execute(
             """
             INSERT INTO suppliers
@@ -1014,29 +1180,16 @@ def update_supplier_runtime(
     latency_ms: int | None = None,
     message: str | None = None,
     db_path: Path | None = None,
+    *,
+    session_epoch: int | None = None,
 ) -> None:
     with get_conn(db_path) as conn:
-        if message is not None:
-            conn.execute(
-                """
-                UPDATE suppliers
-                SET last_status = ?,
-                    last_latency_ms = COALESCE(?, last_latency_ms),
-                    last_checked_at = ?,
-                    last_message = ?
-                WHERE id = ?
-                """,
-                (status, latency_ms, time.time(), str(message), supplier_id),
-            )
-        else:
-            conn.execute(
-                """
-                UPDATE suppliers
-                SET last_status = ?, last_latency_ms = COALESCE(?, last_latency_ms), last_checked_at = ?
-                WHERE id = ?
-                """,
-                (status, latency_ms, time.time(), supplier_id),
-            )
+        conn.execute(
+            "UPDATE suppliers SET last_status=?, last_latency_ms=COALESCE(?,last_latency_ms), "
+            "last_checked_at=?, last_message=COALESCE(?,last_message) "
+            "WHERE id=? AND (? IS NULL OR session_epoch=?)",
+            (status, latency_ms, time.time(), message, supplier_id, session_epoch, session_epoch),
+        )
 
 
 def delete_supplier(supplier_id: str, db_path: Path | None = None) -> None:
@@ -1738,24 +1891,41 @@ def search_catalog_items(
     tokens: list[str],
     limit: int = 40,
     db_path: Path | None = None,
+    *,
+    parsed: ParsedQuery | None = None,
 ) -> list[dict[str, Any]]:
-    if not tokens:
+    if not tokens or limit == 0:
         return []
-    where_clauses = " AND ".join("LOWER(product_title) LIKE ?" for _ in tokens)
-    params: list[Any] = [supplier_id] + [f"%{t.lower()}%" for t in tokens] + [limit]
+    # Raw SQL terms are only a shortlist. A literal "plus" would miss "S24+",
+    # and the frontend's "iPhone SE 2020 (SE2)" can appear as just "iPhone SE2".
+    if parsed:
+        if parsed.model_phrase.startswith("iphone se"):
+            tokens = ["iphone", "se"]
+        else:
+            tokens = [t for t in tokens if t not in {"plus", "xiaomi"}]
+    clauses = ["supplier_id = ?"]
+    params: list[Any] = [supplier_id]
+    if parsed:
+        clauses.append("price_ht >= ?")
+        params.append(MIN_PART_PRICE_HT[parsed.part_category])
+    for token in tokens:
+        clauses.append("product_title LIKE ?")
+        params.append(f"%{token}%")
     with get_conn(db_path) as conn:
         rows = conn.execute(
-            f"""
-            SELECT * FROM catalog_items
-            WHERE supplier_id = ? AND {where_clauses}
-            ORDER BY price_ht ASC
-            LIMIT ?
-            """,
+            f"SELECT * FROM catalog_items WHERE {' AND '.join(clauses)} ORDER BY price_ht, id",
             params,
-        ).fetchall()
+        )
         out = []
-        for r in rows:
-            d = dict(r)
-            d["in_stock"] = bool(d["in_stock"])
-            out.append(d)
+        for row in rows:
+            if parsed and not (
+                is_plausible_part_price(row["price_ht"], parsed.part_category)
+                and title_matches_query(row["product_title"], parsed)
+            ):
+                continue
+            item = dict(row)
+            item["in_stock"] = bool(item["in_stock"])
+            out.append(item)
+            if len(out) == limit:
+                break
         return out

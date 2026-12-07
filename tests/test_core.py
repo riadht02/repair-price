@@ -56,6 +56,243 @@ class TestRepairPriceCore(unittest.TestCase):
         self.assertFalse(title_matches_query("Batterie Galaxy S22 Plus (S906B)", q_bat))
         self.assertFalse(title_matches_query("Cache batterie Samsung Galaxy S22 Ultra", q_bat))
 
+    def test_explicit_shared_supplier_model_lists(self) -> None:
+        from backend.classifier import parse_query, title_matches_query
+
+        cases = [
+            ("Ecran Complet iPhone 12/12 Pro (ReLife)", "écran", ("iPhone 12", "iPhone 12 Pro"),
+             ("iPhone 12 Mini", "iPhone 12 Pro Max")),
+            ("Ecran Complete LCD iPhone 12, 12 Pro - ZY INCELL | APPLE", "écran",
+             ("iPhone 12", "iPhone 12 Pro"), ("iPhone 13",)),
+            ("Batterie iPhone 12 Pro / Apple iPhone 12 (Ti)", "batterie",
+             ("iPhone 12", "iPhone 12 Pro"), ("iPhone 12 Mini",)),
+            ("Batterie S20 FE/S20 FE 5G/A52/A52S 5G (G780F/G781F/A525F/A526B/A528B)", "batterie",
+             ("Galaxy S20 FE", "Galaxy S20 FE 5G", "Galaxy A52", "Galaxy A52s 5G"),
+             ("Galaxy S20", "Galaxy A52s 4G")),
+            ("Ecran Complet Noir Galaxy A52 4G/5G (A525F/A526B)", "écran",
+             ("Galaxy A52 4G", "Galaxy A52 5G"), ("Galaxy A52s 5G",)),
+            ("Lentille Caméra iPhone 7/8/SE2/SE3", "caméra",
+             ("iPhone 7", "iPhone 8", "iPhone SE 2020 (SE2)", "iPhone SE 2022 (SE3)"), ("iPhone 8 Plus",)),
+            ("Écran iPhone 12 Pro / 12 mois de garantie", "écran", ("iPhone 12 Pro",), ("iPhone 12",)),
+            ("Écran iPhone 12 / Pro Max", "écran", (), ("iPhone 12", "iPhone 12 Pro")),
+            ("Adhésif écran iPhone 12/12 Pro", "écran", (), ("iPhone 12", "iPhone 12 Pro")),
+            ("Batterie iPhone 12/12 Pro", "écran", (), ("iPhone 12", "iPhone 12 Pro")),
+        ]
+        for title, part, listed, excluded in cases:
+            for model in (*listed, *excluded):
+                with self.subTest(title=title, model=model):
+                    self.assertEqual(title_matches_query(title, parse_query(f"{part} {model}")), model in listed)
+
+    def test_supplier_search_returns_shared_screen_for_each_model(self) -> None:
+        from unittest.mock import patch
+
+        from backend import db
+        from backend.classifier import parse_query
+        from backend.suppliers import connector
+
+        title = "Écran Complet iPhone 12/12 Pro Soft OLED"
+        products = [
+            {"title": title, "price": "29.90", "url": "/products/shared-screen"},
+            {"title": "Écran Complet iPhone 12 Mini Soft OLED", "price": "29.90", "url": "/products/mini"},
+        ]
+        response = (200, "application/json", json.dumps({"products": products}))
+        db.save_session_cookies("deshgsm", cookie_header="session=test")
+        supplier = db.get_supplier("deshgsm")
+        with patch.object(connector, "_sync_http_get", return_value=response):
+            for model in ("iPhone 12", "iPhone 12 Pro"):
+                with self.subTest(model=model):
+                    result = asyncio.run(connector.fetch_supplier_offers(supplier, parse_query(f"écran {model}")))
+                    self.assertEqual(result.status, "ok")
+                    self.assertEqual([offer["product_title"] for offer in result.offers], [title])
+
+    def test_supplier_search_model_and_part_boundaries(self) -> None:
+        from backend.classifier import parse_query, title_matches_query
+
+        cases = [
+            ("écran Xiaomi 14", "Écran OLED iPhone 14", False),
+            ("écran Xiaomi 14", "Écran Redmi Note 14", False),
+            ("écran Xiaomi 14", "Écran Mi 14 Service Pack", True),
+            ("écran Samsung Galaxy A15", "Écran Oppo A15", False),
+            ("écran Samsung Galaxy A15", "Écran Galaxy A52 / Oppo A15", False),
+            ("écran Samsung Galaxy A15", "Écran A15", True),
+            ("écran Samsung Galaxy A05s", "Écran Galaxy A05/A05s", True),
+            ("écran iPhone 12 Pro Max", "Écran Apple iPhone12ProMax", True),
+            ("écran iPhone 12 Pro", "Écran Apple iPhone12ProMax", False),
+            ("écran iPhone 12 Pro", "LCD IPHONE 12 / 12PRO FHD INCELL", True),
+            ("écran iPhone SE 2020 (SE2)", "LCD iPhone SE2 noir", True),
+            ("écran iPhone SE3", "LCD iPhone SE 2022", True),
+            ("écran iPhone SE 2020 (SE2)", "LCD iPhone SE3 noir", False),
+            ("batterie Galaxy A15 5G", "Batterie Samsung Galaxy A15 4G (A155F) / 5G (A156B)", True),
+            ("batterie Galaxy A15 5G", "Batterie Galaxy A15 4G (A155F) / A16 5G", False),
+            ("écran Redmi Note 13 Pro 5G", "Écran Redmi Note 13 Pro+ 5G", False),
+            ("back cover for iPhone 12", "Cache batterie iPhone 12", True),
+            ("batterie iPhone 12", "Battery Cover for iPhone 12", False),
+            ("charging port for iPhone 12", "Charging Port Flex for iPhone 12", True),
+            ("connecteur iPhone 12", "USB Charging Cable for iPhone 12", False),
+            ("connecteur iPhone 12", "Wireless Charging Coil for iPhone 12", False),
+            ("écran iPhone 12", "Tempered Glass Screen Protector for iPhone 12", False),
+            ("écran iPhone 12", "Display Adhesive for iPhone 12", False),
+            ("écran Galaxy A52", "Ecran Complet Galaxy A52 (Sans batterie)", True),
+            ("écran iPhone 12", "Écran iPhone 12 Pro / 12 GB", False),
+            ("écran iPhone 12 Pro", "Écran iPhone 12 (non compatible avec iPhone 12 Pro)", False),
+            ("écran iPhone 12", "Écran iPhone 12 (non compatible avec iPhone 12 Pro)", True),
+            ("écran iPhone 12 Pro", "Écran iPhone 12/12 Pro (sauf Pro)", False),
+            ("écran iPhone 12 Pro", "Écran iPhone 12/12 Pro (sauf 12 Pro)", False),
+            ("écran", "Écran Galaxy A52", False),
+            ("écran Apple", "Écran Apple iPhone 12", False),
+        ]
+        for query, title, expected in cases:
+            with self.subTest(query=query, title=title):
+                self.assertEqual(title_matches_query(title, parse_query(query)), expected)
+
+    def test_imported_catalog_filters_before_result_limit(self) -> None:
+        from unittest.mock import patch
+
+        from backend import db
+        from backend.classifier import parse_query
+        from backend.suppliers import connector
+
+        noise = [{"product_title": f"Screen protector Galaxy S24+ {i}", "price_ht": 10} for i in range(60)]
+        db.replace_catalog_items("utopya", noise + [
+            {"product_title": "Écran Galaxy S24+", "price_ht": 2},
+            {"product_title": "Écran Galaxy S24+", "price_ht": 45},
+            {"product_title": "Écran iPhone 8 / SE2", "price_ht": 25},
+        ])
+        supplier = db.get_supplier("utopya")
+        with patch.object(connector, "_sync_http_get") as http:
+            for model, price in (("Galaxy S24 Plus", 45), ("iPhone SE 2020 (SE2)", 25)):
+                result = asyncio.run(connector.fetch_supplier_offers(supplier, parse_query(f"écran {model}")))
+                self.assertEqual(result.source, "catalog")
+                self.assertEqual([offer["price_ht"] for offer in result.offers], [price])
+            http.assert_not_called()
+
+    def test_live_search_fallback_uses_eligible_net_price_and_first_success(self) -> None:
+        from unittest.mock import patch
+
+        from backend import db
+        from backend.classifier import parse_query
+        from backend.suppliers import connector
+
+        supplier = db.get_supplier("world_itech")
+        query = parse_query("écran iPhone 12 Pro")
+        def page(price):
+            product = {"title": "Écran iPhone 12/12 Pro", "link": "/shared", "price": price, "reference": "SCR"}
+            return 200, "application/json", json.dumps({"results": [product, product]})
+
+        for prices in ((24,), (7, 24)):
+            with self.subTest(prices=prices), patch.object(connector, "_sync_http_get", side_effect=[page(p) for p in prices]) as http:
+                result = asyncio.run(connector.fetch_supplier_offers(supplier, query))
+                self.assertEqual(result.status, "ok")
+                self.assertEqual([offer["price_ht"] for offer in result.offers], [20])
+                self.assertEqual(http.call_count, len(prices))
+
+    def test_foneday_shortlists_compatible_skus_before_price_and_stock(self) -> None:
+        from unittest.mock import patch
+
+        from backend.classifier import parse_query
+        from backend.suppliers import connector
+
+        calls = []
+        def reply(url, cookie, timeout, *, json_body, extra_headers):
+            calls.append(json_body)
+            if url == connector.FONEDAY_MEILI_URL:
+                hits = [{"sku": "film", "title": "Screen Protector iPhone 12 Pro"}]
+                if json_body["q"] == "iphone 12 pro":
+                    hits.append({"sku": "screen", "title": "Display iPhone 12/12 Pro"})
+                data = {"hits": hits}
+            elif url == connector.FONEDAY_PRICE_URL:
+                data = {"articlePriceInfos": {"screen": {"price": 28}}}
+            else:
+                data = {"articleStockInfos": {"screen": {"stock": 2}}}
+            return 200, "application/json", json.dumps(data)
+
+        query = parse_query("écran iPhone 12 Pro")
+        with patch.object(connector, "_sync_http_post", side_effect=reply):
+            status, items, locked, _ = connector._sync_fetch_foneday(
+                query.device_model, query.part_category, "XSRF-TOKEN=test", 3, parsed=query,
+            )
+        self.assertEqual(status, 200)
+        self.assertFalse(locked)
+        self.assertEqual([p.sku for p in items], ["screen"])
+        self.assertEqual([c.get("q") for c in calls[:2]], ["iphone 12 pro display", "iphone 12 pro"])
+        self.assertEqual(calls[2:], [{"skus": ["screen"]}, {"skus": ["screen"]}])
+
+    def test_supplier_cache_rechecks_enabled_supplier_and_compatible_part(self) -> None:
+        from backend import db
+        from backend.search_engine import stream_search_events
+
+        key = "ecran:xiaomi 14"
+        for sid, titles in (("utopya", ["Écran Xiaomi 14", "Écran iPhone 14"]), ("sosav", ["Écran Xiaomi 14"])):
+            db.store_supplier_offers(key, sid, [
+                {"supplier_name": sid, "product_title": t, "price_ht": 30, "quality_tier": "original",
+                 "quality_label": "Original", "raw_source": "live"} for t in titles
+            ])
+
+        async def first_cache():
+            stream = stream_search_events("écran Xiaomi 14", mode="live")
+            try:
+                await anext(stream)
+                event = await anext(stream)
+                self.assertTrue(event.startswith("event: cache_hit"))
+                return json.loads(event.split("data: ", 1)[1])
+            finally:
+                await stream.aclose()
+        hit = asyncio.run(first_cache())
+        self.assertEqual(hit["suppliers_cached"], ["utopya"])
+        self.assertEqual(hit["total_offers"], 1)
+
+    def test_configured_html_suppliers_accept_only_the_shared_screen(self) -> None:
+        from unittest.mock import patch
+
+        from backend import db
+        from backend.classifier import parse_query
+        from backend.suppliers import connector
+
+        cards = {
+            "magento": '<li class="product-item"><a class="product-item-link" href="/{i}">{title}</a>'
+                       '<span class="price" data-price-amount="24">24,00 €</span></li>',
+            "prestashop": '<article class="product-miniature"><h3 class="product-title"><a href="/{i}">{title}</a></h3>'
+                          '<span class="price" itemprop="price" content="24">24,00 €</span></article>',
+            "jensmobiles": '<div class="boite_produit1"><h3 class="bp_designation"><a href="/{i}">{title}</a></h3>'
+                           '<div class="bp_prix">24,00 € HT</div></div>',
+            "axesspop": '<li class="ax-prod"><a class="ax-prod__name" href="/{i}">{title}</a>'
+                        '<div class="ax-prod__price">24,00 € HT</div></li>',
+        }
+        titles = ["Écran iPhone 12/12Pro", "Écran iPhone 12 Pro Max", "Adhésif écran iPhone 12 Pro"]
+        for supplier in db.list_suppliers():
+            card = cards.get(supplier["platform"])
+            if card is None:
+                continue
+            with self.subTest(supplier=supplier["id"]):
+                if supplier["requires_auth"]:
+                    db.save_session_cookies(supplier["id"], cookie_header="session=test")
+                page = '<div id="js-product-list">' + "".join(
+                    card.format(title=title, i=i) for i, title in enumerate(titles)
+                ) + "</div>"
+                with patch.object(connector, "_sync_http_get", return_value=(200, "text/html", page)) as http:
+                    result = asyncio.run(connector.fetch_supplier_offers(supplier, parse_query("écran iPhone 12 Pro")))
+                self.assertEqual(result.status, "ok")
+                self.assertEqual([o["product_title"] for o in result.offers], titles[:1])
+                self.assertEqual(result.offers[0]["price_ht"], 20 if supplier["price_tax_type"] == "TTC" else 24)
+                http.assert_called_once()
+
+    def test_invalid_supplier_prices_do_not_hide_valid_products(self) -> None:
+        from backend.suppliers.parsers import parse_euro_price, parse_mobilax_json, parse_shopify_suggest
+
+        for value in ("−15,00 €", "10000", "1e9", "sur devis"):
+            self.assertIsNone(parse_euro_price(value), value)
+        self.assertEqual(parse_euro_price("1 200,50 € HT"), 1200.5)
+        items, _ = parse_mobilax_json(json.dumps({"data": {"products": [
+            {"name": "Ecran iPhone 12", "price": "0", "price_ht": "34,50"}
+        ]}}), "https://example.test")
+        self.assertEqual(items[0].price_ht, 34.5)
+
+        body = {"products": [None, {"title": "Invalid", "price": "inf"}, {"title": "Valid", "price": 28}]}
+        products, auth = parse_shopify_suggest(json.dumps(body), "https://example.test")
+        self.assertFalse(auth)
+        self.assertEqual([p.price_ht for p in products], [None, 28])
+        self.assertEqual(parse_shopify_suggest("[]", "https://example.test"), ([], False))
+
     def test_quality_classification_real_french_supplier_titles(self) -> None:
         from backend.classifier import classify_quality
 
@@ -246,7 +483,7 @@ class TestRepairPriceCore(unittest.TestCase):
             self.assertEqual(res_csv.status, 200)
             self.assertEqual(json.loads(res_csv.data.decode())["imported"], 1)
 
-            # Session status transitions (zero-lie live check): disconnected -> expired (403) -> active (200+price) -> disconnected
+            # Session status transitions (zero-lie live check): a refused first import leaves the supplier disconnected; accepted import connects it
             from unittest.mock import patch
             from backend.suppliers import auth
 
@@ -258,7 +495,7 @@ class TestRepairPriceCore(unittest.TestCase):
             with patch.object(
                 auth,
                 "_sync_http_get",
-                return_value=(403, "text/html", "<html>Connectez-vous pour voir les prix</html>"),
+                return_value=(401, "text/html", "<html>Connectez-vous pour voir les prix</html>"),
             ):
                 save_bad = http.request(
                     "POST",
@@ -274,7 +511,8 @@ class TestRepairPriceCore(unittest.TestCase):
             sups_bad = {
                 s["id"]: s for s in json.loads(http.request("GET", f"{base}/api/suppliers").data.decode())
             }
-            self.assertEqual(sups_bad["utopya"]["session_state"], "expired")
+            self.assertEqual(sups_bad["utopya"]["session_state"], "disconnected")
+            self.assertFalse(bad_json["saved"])
 
             with patch.object(
                 auth,
@@ -308,23 +546,13 @@ class TestRepairPriceCore(unittest.TestCase):
             server.should_exit = True
             thread.join(timeout=3.0)
 
-    def test_login_form_parser_csrf_extraction(self) -> None:
-        from backend.suppliers.auth import _extract_login_form
+    def test_direct_password_login_is_retired(self) -> None:
+        from backend.main import api_login_credentials
+        from fastapi import HTTPException
 
-        magento_form = """
-        <form action="/customer/account/loginPost/" method="post">
-          <input type="hidden" name="form_key" value="secretCsrf99" />
-          <input type="email" name="login[username]" />
-          <input type="password" name="login[password]" />
-        </form>
-        """
-        action, hidden, email_f, pass_f = _extract_login_form(
-            magento_form, "https://www.utopya.fr/customer/account/login/"
-        )
-        self.assertEqual(action, "https://www.utopya.fr/customer/account/loginPost/")
-        self.assertEqual(hidden.get("form_key"), "secretCsrf99")
-        self.assertEqual(email_f, "login[username]")
-        self.assertEqual(pass_f, "login[password]")
+        with self.assertRaises(HTTPException) as rejection:
+            asyncio.run(api_login_credentials("utopya"))
+        self.assertEqual(rejection.exception.status_code, 410)
 
     def test_new_suppliers_parsers_and_url_templates(self) -> None:
         from backend import db
@@ -810,12 +1038,13 @@ class TestRepairPriceCore(unittest.TestCase):
         now = time.time()
         key = "ecran:iphone 14 plus"
 
+        midnight = time.mktime((*time.localtime(now)[:3], 0, 0, 0, 0, 0, -1))
         # 200 days ago (only in 1Y), 60 days ago (in 3M & 1Y), 10 days ago (in 1M, 3M, 1Y), today (upsert twice)
         snapshots = [
             (now - 200 * 86400, 32.0, 80.0),
             (now - 60 * 86400, 28.0, 75.0),
             (now - 10 * 86400, 25.0, 70.0),
-            (now - 300, 24.0, 70.0),
+            (max(midnight, now - 300), 24.0, 70.0),
             (now, 22.0, 65.0),  # same day -> must upsert, not duplicate
         ]
         for ts, med_ht, client_ttc in snapshots:
@@ -1757,10 +1986,11 @@ class TestRepairPriceCore(unittest.TestCase):
         db.update_supplier_runtime("utopya", "session_active", 120, message="Session vérifiée")
         self.assertEqual(_by_id()["utopya"]["session_state"], "active")
 
-        # Every failure status maps strictly to "expired"
+        # Only affirmative authentication failures require a new sign-in.
         for err_st in ("session_expired", "auth_required", "blocked", "session_error", "timeout", "error"):
             db.update_supplier_runtime("utopya", err_st, 200, message=f"Err {err_st}")
-            self.assertEqual(_by_id()["utopya"]["session_state"], "expired")
+            expected = "expired" if err_st in ("session_expired", "auth_required") else "unverified"
+            self.assertEqual(_by_id()["utopya"]["session_state"], expected)
 
         # Mobilax with expired JWT and no refresh token must be "expired" even if last_status="session_active"
         hdr = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode().rstrip("=")
@@ -1828,13 +2058,13 @@ class TestRepairPriceCore(unittest.TestCase):
         self.assertEqual(res_fa["session_state"], "active")
         self.assertEqual(res_fa["priced_count"], 1)
 
-        # 5. Timeout -> always RED (expired) with diagnostic last_message persisted
+        # 5. A timeout preserves the session and records the verification issue.
         with patch.object(auth, "_sync_http_get", side_effect=urllib3.exceptions.TimeoutError("timed out")):
             res_to = auth._sync_verify_supplier_session(fa_sup, timeout_sec=3.0)
         self.assertFalse(res_to["active"])
-        self.assertEqual(res_to["session_state"], "expired")
+        self.assertEqual(res_to["session_state"], "unverified")
         fa_after_to = _by_id()["france_access"]
-        self.assertEqual(fa_after_to["session_state"], "expired")
+        self.assertEqual(fa_after_to["session_state"], "unverified")
         self.assertTrue(fa_after_to["last_message"])
 
         # 6. Connector guard: requires_auth supplier without cookie in live mode returns auth_required immediately
@@ -2367,7 +2597,7 @@ class TestRepairPriceCore(unittest.TestCase):
         </article>
         """
         items, auth_req = parse_melectronique_html(melec_empty, "https://m-electronique.fr")
-        self.assertTrue(auth_req)
+        self.assertFalse(auth_req)
         self.assertEqual(len(items), 1)
         self.assertIsNone(items[0].price_ht)
         self.assertEqual(items[0].sku, "8265")
@@ -2468,7 +2698,7 @@ class TestRepairPriceCore(unittest.TestCase):
         db.save_session_cookies("m_electronique", cookie_header="PHPSESSID=testmelec")
         with patch.object(auth, "_sync_http_get", return_value=(200, "text/html", melec_empty)):
             res_m_exp = auth._sync_verify_supplier_session(melec_sup)
-            self.assertEqual(res_m_exp["session_state"], "expired")
+            self.assertEqual(res_m_exp["session_state"], "unverified")
             self.assertFalse(res_m_exp["active"])
         with patch.object(auth, "_sync_http_get", return_value=(200, "text/html", melec_auth)):
             res_m_act = auth._sync_verify_supplier_session(melec_sup)
