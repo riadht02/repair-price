@@ -9,7 +9,7 @@ import time
 from typing import Any, AsyncIterator
 
 from backend import db
-from backend.classifier import parse_query
+from backend.classifier import is_plausible_part_price, parse_query, title_matches_query
 from backend.pricing import aggregate_tiers
 from backend.suppliers.connector import SupplierFetchResult, fetch_supplier_offers
 
@@ -110,8 +110,12 @@ async def stream_search_events(
     try:
         cached_offers = [] if force_refresh else db.get_cached_offers(parsed.query_key, ttl_hours=ttl_hours)
         # Keep cache matching mode (don't mix demo cached offers into live mode)
+        active_ids = {sup["id"] for sup in active_suppliers}
         filtered_cache = [
-            o for o in cached_offers if (o.get("raw_source") == "demo") == use_demo
+            o for o in cached_offers
+            if o["supplier_id"] in active_ids and (o.get("raw_source") == "demo") == use_demo
+            and is_plausible_part_price(o["price_ht"], parsed.part_category)
+            and title_matches_query(o["product_title"], parsed)
         ]
         if filtered_cache:
             for o in filtered_cache:

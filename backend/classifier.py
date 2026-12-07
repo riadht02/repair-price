@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import cached_property, lru_cache
 
 
 PART_LABELS_FR: dict[str, str] = {
@@ -104,6 +106,8 @@ VARIANT_MODIFIERS = {
     "flip",
     "neo",
     "xl",
+    "fusion",
+    "core",
 }
 
 BRAND_ALIASES = {
@@ -123,17 +127,21 @@ OPTIONAL_MODEL_BRANDS = {"apple", "samsung", "galaxy", "xiaomi", "google", "moto
 
 # Keep model separators until compatibility has been read from the title.
 _MODEL_LIST_SEPARATOR = re.compile(r"[/,&;|]|\b(?:et|and)\b", re.IGNORECASE)
-_MODEL_BRANDS = "|".join(sorted(set().union(*BRAND_ALIASES.values())))
+_BRAND_WORDS = set().union(*BRAND_ALIASES.values())
+_MODEL_BRANDS = "|".join(sorted(_BRAND_WORDS))
 _MODEL_FAMILY = rf"(?:{_MODEL_BRANDS})(?: [a-z]+){{0,2}}"
-_MODEL_NUMBER = r"(?:[a-z]{0,2}[1-9]\d{0,2}[a-z]{0,2}|x[rs]?|se(?: ?[23]| 202[02])?)"
+_MODEL_NUMBER = r"(?:[a-z]{0,2}\d{1,3}[a-z]{0,2}|x[rs]?|se(?: ?[23]| 202[02])?)"
 _MODEL_SUFFIX = rf"(?: (?:{'|'.join(sorted(VARIANT_MODIFIERS | {'4g', '5g'}))})\b)*"
 # A bare number followed by units is often a warranty period or a spec after a slash.
-_NOT_A_SPEC = r"(?! (?:\d+|ans?|mois|years?|months?|hz|mm|w|pouces?|inches)\b)"
+_NOT_A_SPEC = r"(?! (?:\d+|ans?|mois|years?|months?|hz|mm|w|watts?|gb|go|mah|volts?|pcs|pieces|pouces?|inches)\b)"
 _MODEL_LIST = re.compile(
-    rf"\b(?:{_MODEL_FAMILY} {_MODEL_NUMBER}|[a-z][1-9]\d{{0,2}}[a-z]?)\b{_MODEL_SUFFIX}"
+    rf"\b(?:{_MODEL_FAMILY} {_MODEL_NUMBER}|[a-z]\d{{1,3}}[a-z]?)\b{_MODEL_SUFFIX}"
     rf"(?: / (?:(?:{_MODEL_FAMILY} )?{_MODEL_NUMBER}|[45]g)\b{_NOT_A_SPEC}{_MODEL_SUFFIX})+"
 )
 _LISTED_MODEL = re.compile(rf"(?:(?P<family>{_MODEL_FAMILY}) )?(?P<model>{_MODEL_NUMBER}{_MODEL_SUFFIX})")
+_PAREN_MODEL_CODE = re.compile(r"\(\s*(?:sm-)?[a-z]\d{3}[a-z]?(?:\s*/\s*(?:sm-)?[a-z]\d{3}[a-z]?)*\s*\)", re.I)
+# Parenthesized exclusions and trailing "sauf ..." describe unsupported models.
+_EXCLUSION = re.compile(r"\b(?:sauf|except(?: for)?|non compatible(?: avec)?|not (?:compatible with|for)|incompatible (?:with|avec))\s+([^);.\n]+)", re.I)
 _IPHONE_SE_ALIASES = {
     "iphone se2": "iphone se 2020",
     "iphone se 2": "iphone se 2020",
@@ -143,6 +151,10 @@ _IPHONE_SE_ALIASES = {
     "iphone se 2022 se3": "iphone se 2022",
 }
 
+_SE_GENERATION = re.compile(r"\b(?:" + "|".join(sorted(_IPHONE_SE_ALIASES, key=len, reverse=True)) + r")\b")
+_OTHER_FAMILY_MODEL = re.compile(r"\b(?:" + "|".join(sorted(set().union(*BRAND_ALIASES.values()) - BRAND_ALIASES["samsung"])) + r")\b")
+
+
 STOP_WORDS = {
     "de",
     "du",
@@ -150,6 +162,7 @@ STOP_WORDS = {
     "le",
     "les",
     "pour",
+    "for",
     "et",
     "avec",
     "complet",
@@ -172,8 +185,8 @@ STOP_WORDS = {
 }
 
 PART_PATTERNS: list[tuple[str, list[str]]] = [
-    ("vitre_arriere", ["vitre arriere", "cache batterie", "cache arriere", "back glass", "coque arriere", "chassis arriere", "facade arriere"]),
-    ("connecteur", ["connecteur de charge", "connecteur charge", "port de charge", "port charge", "dock charge", "nappe de charge", "connecteur"]),
+    ("vitre_arriere", ["vitre arriere", "cache batterie", "cache arriere", "back glass", "back cover", "battery cover", "coque arriere", "chassis arriere", "facade arriere"]),
+    ("connecteur", ["connecteur de charge", "connecteur charge", "port de charge", "port charge", "dock charge", "nappe de charge", "charging port", "charge port", "connecteur"]),
     ("batterie", ["batterie", "battery", "accu"]),
     ("camera", ["module cameras", "module camera", "camera arriere", "camera avant", "lentille camera", "vitre camera", "cameras", "camera", "appareil photo"]),
     ("ecran", ["ecran complet", "bloc ecran", "afficheur", "vitre tactile", "ecran", "screen", "display", "lcd", "oled"]),
@@ -181,6 +194,12 @@ PART_PATTERNS: list[tuple[str, list[str]]] = [
 
 ACCESSORY_NOISE = {
     "ecran": [
+        "screen protector",
+        "tempered glass",
+        "display adhesive",
+        "screen adhesive",
+        "display connector",
+        "display flex cable",
         "verre trempe",
         "film hydrogel",
         "film de protection",
@@ -249,6 +268,11 @@ ACCESSORY_NOISE = {
         "lentille",
     ],
     "batterie": [
+        "battery cover",
+        "battery door",
+        "battery adhesive",
+        "battery connector",
+        "battery tester",
         "kit adhesif",
         "bande adhesive",
         "adhesif",
@@ -274,7 +298,11 @@ ACCESSORY_NOISE = {
         "verre trempe",
     ],
     "connecteur": [
-        "cable ",
+        "wall charger",
+        "wireless charger",
+        "wireless charging coil",
+        "charging cable",
+        "cable usb",
         "chargeur secteur",
         "adaptateur secteur",
         "ecran ",
@@ -298,6 +326,8 @@ ACCESSORY_NOISE = {
         "lentille seule",
     ],
     "camera": [
+        "camera lens protector",
+        "camera protector",
         "verre trempe",
         "protection camera",
         "vitre camera seule",
@@ -330,7 +360,8 @@ def is_plausible_part_price(price_ht: float | None, part_category: str) -> bool:
     if price_ht is None:
         return False
     floor = MIN_PART_PRICE_HT.get(part_category, 0.50)
-    return float(price_ht) >= floor
+    value = float(price_ht)
+    return math.isfinite(value) and value >= floor
 
 # Marketing phrases containing variant words ("plus", "pro", "max") that are NOT part of the phone model name
 MARKETING_VARIANT_PHRASES = (
@@ -347,23 +378,38 @@ MARKETING_VARIANT_PHRASES = (
 )
 
 
+_COMBINING_MARKS = re.compile(r"[\u0300-\u036f]")
+_COMPACT_FAMILY = re.compile(r"\b(iphone|ipad|pixel|redmi|poco|moto|honor|oppo)(?=\d)")
+_COMPACT_VARIANT = re.compile(r"(\d)(pro(?:max)?|mini|plus|ultra)\b|\bpromax\b")
+_NON_MODEL_CHARS = re.compile(r"[^a-z0-9]+")
+
+
+def _split_variant(match: re.Match[str]) -> str:
+    return (match[1] or "") + " " + (match[2] or "promax").replace("promax", "pro max")
+
+
+@lru_cache(maxsize=4096)
 def normalize_text(text: str) -> str:
     """Lowercase, strip accents, normalize punctuation and whitespace."""
-    nfkd = unicodedata.normalize("NFKD", text or "")
-    stripped = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
-    lowered = stripped.lower()
-    # Protect display resolution suffixes (HD+, FHD+, QHD+) so they never trigger the "plus" phone variant
-    lowered = re.sub(r"\b(f?hd|qhd|uhd)\+", r"\1", lowered)
-    # Normalize common model shorthand like "s24+" -> "s24 plus", "s24+(s926b)" -> "s24 plus s926b", "14+" -> "14 plus"
-    lowered = re.sub(r"([a-z0-9])\+(?![a-z0-9])", r"\1 plus ", lowered)
-    # Split compact tokens like "iphone14" -> "iphone 14"
-    lowered = re.sub(
-        r"\b(iphone|ipad|pixel|redmi|poco|moto|honor|oppo)(\d+[a-z]?)\b",
-        r"\1 \2",
-        lowered,
-    )
-    lowered = re.sub(r"[^a-z0-9]+", " ", lowered)
-    return re.sub(r"\s+", " ", lowered).strip()
+    lowered = (text or "").lower()
+    if not lowered.isascii():
+        lowered = _COMBINING_MARKS.sub("", unicodedata.normalize("NFKD", lowered))
+    if "+" in lowered:
+        lowered = re.sub(r"\b(f?hd|qhd|uhd)\+", r"\1", lowered)
+        lowered = re.sub(r"([a-z0-9])\+(?![a-z0-9])", r"\1 plus ", lowered)
+    lowered = _COMPACT_FAMILY.sub(r"\1 ", lowered)
+    lowered = _COMPACT_VARIANT.sub(_split_variant, lowered)
+    return _NON_MODEL_CHARS.sub(" ", lowered).strip()
+
+
+def _core_model_tokens(tokens: list[str]) -> list[str]:
+    core = [t for t in tokens if t not in OPTIONAL_MODEL_BRANDS]
+    # The brand distinguishes a numbered Xiaomi flagship from e.g. an iPhone 14.
+    if len(core) >= 2 and core[0] == "mi" and core[1][0].isdigit():
+        core[0] = "xiaomi"
+    if "xiaomi" in tokens and core and core[0][0].isdigit():
+        core.insert(0, "xiaomi")
+    return core or tokens
 
 
 @dataclass
@@ -379,6 +425,10 @@ class ParsedQuery:
     required_variants: set[str]
     forbidden_variants: set[str]
     search_terms: str
+
+    @cached_property
+    def has_device_model(self) -> bool:
+        return any(token not in _BRAND_WORDS for token in self.model_tokens)
 
 
 def parse_query(raw_query: str) -> ParsedQuery:
@@ -418,17 +468,16 @@ def parse_query(raw_query: str) -> ParsedQuery:
 
     # Remove redundant generic brand words from strict matching if model line is explicit
     # e.g., "samsung galaxy s22 ultra" -> keep "s22", "ultra" as core tokens (brand optional in supplier titles)
-    core_tokens = [t for t in tokens if t not in OPTIONAL_MODEL_BRANDS]
-    if not core_tokens:
-        core_tokens = tokens
+    core_tokens = _core_model_tokens(tokens)
 
-    present_variants = {t for t in tokens if t in VARIANT_MODIFIERS}
+    phrase = " ".join(core_tokens)
+    present_variants = VARIANT_MODIFIERS.intersection(_IPHONE_SE_ALIASES.get(phrase, phrase).split())
     forbidden_variants = set(VARIANT_MODIFIERS) - present_variants
     if "pro" in present_variants and "max" not in present_variants:
         forbidden_variants.add("max")
 
     device_model = " ".join(tokens).strip() or norm
-    model_phrase = " ".join(core_tokens).strip() or device_model
+    model_phrase = phrase or device_model
     query_key = f"{part_category}:{normalize_text(device_model)}"
 
     part_search_word = {
@@ -457,6 +506,8 @@ def parse_query(raw_query: str) -> ParsedQuery:
 
 
 def _shared_model_list_matches(title: str, model_phrase: str) -> bool:
+    if "(" in title:
+        title = _PAREN_MODEL_CODE.sub("", title)
     segments = _MODEL_LIST_SEPARATOR.split(title)
     if len(segments) < 2:
         return False
@@ -481,41 +532,46 @@ def _shared_model_list_matches(title: str, model_phrase: str) -> bool:
                 if match is None:
                     continue
                 if match["family"]:
-                    family = [token for token in match["family"].split() if token not in OPTIONAL_MODEL_BRANDS]
+                    family = match["family"].split()
                 model = match["model"]
             previous_model = model
-            listed = " ".join([*family, model])
+            listed = " ".join(_core_model_tokens([*family, *model.split()]))
             if _IPHONE_SE_ALIASES.get(listed, listed) == requested:
                 return True
     return False
 
 
+_BUNDLED_SEAL = re.compile(
+    r"\b(?:(?:avec|inclus|incluse|offert|offerte|fourni|fournie)\s+(?:un\s+|son\s+|le\s+)?"
+    r"(?:adhesif|adhesive|joint|sticker)|(?:adhesif|adhesive|joint)\s+"
+    r"(?:inclus|incluse|offert|offerte|fourni|fournie|pre\s*pose))\b"
+)
+_CONSUMABLE_START = re.compile(
+    r"^(?:kit|pack|lot|jeu|boite|bande|film|verre|protection|adhesif|adhesive|joint|sticker|autocollant|"
+    r"nappe|connecteur|visserie|cadre|chassis|grille)\b"
+)
+
+
 def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
     """Verify the part category and match an exact model, including explicit compatibility lists."""
     norm_title = normalize_text(title)
-    if not norm_title:
+    if not norm_title or not parsed.has_device_model:
         return False
 
     # 1. Reject accessory / unrelated part noise
     # Adhesives/joints/stickers are ALWAYS rejected unless explicitly described as an included bonus
     # (e.g. "Ecran Complet OLED avec adhésif offert"), NEVER when the product itself is an adhesive kit!
-    _bundled_seal_re = re.compile(
-        r"\b(?:(?:avec|inclus|incluse|offert|offerte|fourni|fournie)\s+(?:un\s+|son\s+|le\s+)?"
-        r"(?:adhesif|adhesive|joint|sticker)|(?:adhesif|adhesive|joint)\s+"
-        r"(?:inclus|incluse|offert|offerte|fourni|fournie|pre\s*pose))\b"
-    )
-    _starts_with_consumable = bool(
-        re.match(
-            r"^(?:kit|pack|lot|jeu|boite|bande|film|verre|protection|adhesif|adhesive|joint|sticker|autocollant|nappe|connecteur|visserie|cadre|chassis|grille)\b",
-            norm_title,
-        )
-    )
+    part_title = norm_title
+    if parsed.part_category == "vitre_arriere":
+        part_title = part_title.replace("cache batterie", "cache arriere")
+    elif parsed.part_category == "ecran":
+        part_title = part_title.replace("sans batterie", "").replace("without battery", "")
     for noise in ACCESSORY_NOISE.get(parsed.part_category, []):
-        if noise in norm_title:
+        if noise in part_title:
             if (
                 noise in ("adhesif", "adhesive", "sticker", "joint noir", "joint ")
-                and not _starts_with_consumable
-                and _bundled_seal_re.search(norm_title)
+                and not _CONSUMABLE_START.match(norm_title)
+                and _BUNDLED_SEAL.search(norm_title)
             ):
                 continue
             return False
@@ -533,7 +589,7 @@ def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
     elif parsed.part_category == "connecteur":
         if not any(
             k in norm_title
-            for k in ("connecteur", "charge", "charging", "dock", "usb", "lightning")
+            for k in ("connecteur", "port de charge", "nappe de charge", "nappe charge", "charging port", "charge port", "dock charge", "dock de charge", "dock connector", "usb port", "port usb", "flex lightning")
         ):
             return False
     elif parsed.part_category == "vitre_arriere":
@@ -557,39 +613,36 @@ def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
         if not any(k in norm_title for k in ("camera", "lentille", "photo")):
             return False
 
-    if _shared_model_list_matches(title, parsed.model_phrase):
-        return True
-
-    # 3. Strip marketing phrases ("premium plus", "eco fix plus") before model/variant matching
-    cleaned_for_model = norm_title
-    for phrase in MARKETING_VARIANT_PHRASES:
-        cleaned_for_model = cleaned_for_model.replace(phrase, " ")
-    cleaned_for_model = re.sub(r"\s+", " ", cleaned_for_model).strip()
-
-    # 4. Require contiguous model phrase match when >= 2 tokens (e.g. "iphone 14 plus", "s22 ultra")
-    # This eliminates false positives like "Premium Plus ... iPhone 14" matching "iPhone 14 Plus"!
-    if len(parsed.model_tokens) >= 2:
-        phrase_re = r"\b" + r"\s+".join(re.escape(t) for t in parsed.model_tokens) + r"\b"
-        m_phrase = re.search(phrase_re, cleaned_for_model)
-        if not m_phrase:
-            return False
-        # Check the token immediately following the matched model phrase isn't a forbidden variant
-        after = cleaned_for_model[m_phrase.end() :].strip().split()
-        if after and after[0] in parsed.forbidden_variants:
-            return False
-    else:
-        title_tokens = set(cleaned_for_model.split())
-        for tok in parsed.model_tokens:
-            if tok not in title_tokens:
+    requested = _IPHONE_SE_ALIASES.get(parsed.model_phrase, parsed.model_phrase)
+    cleaned = norm_title
+    if _EXCLUSION.search(title):
+        for clause in _EXCLUSION.finditer(title):
+            excluded = normalize_text(clause[1])
+            # A bare modifier in "sauf Pro" qualifies this model family.
+            if requested.endswith(" " + excluded) or _shared_model_list_matches(clause[1], requested):
                 return False
+            if (f" {requested} " in f" {excluded} "
+                    and parsed.forbidden_variants.isdisjoint(excluded.split())):
+                return False
+        title = _EXCLUSION.sub(" ", title)
+        cleaned = normalize_text(title)
+    for phrase in MARKETING_VARIANT_PHRASES:
+        if phrase in cleaned:
+            cleaned = " ".join(cleaned.replace(phrase, " ").split())
 
-    # 5. Global forbidden variant guard (prevents iPhone 14 Pro Max leaking into iPhone 14 Plus)
-    title_tokens = set(cleaned_for_model.split())
-    for forbidden in parsed.forbidden_variants:
-        if forbidden in title_tokens:
-            return False
+    if requested.startswith("iphone se") and "iphone se" in cleaned:
+        cleaned = _SE_GENERATION.sub(lambda m: _IPHONE_SE_ALIASES[m[0]], cleaned)
+    if requested.startswith("xiaomi ") and "mi " in cleaned:
+        cleaned = re.sub(r"\bmi (?=\d)", "xiaomi ", cleaned)
 
-    return True
+    if f" {requested} " in f" {cleaned} " and parsed.forbidden_variants.isdisjoint(cleaned.split()):
+        # Some Galaxy and Oppo names overlap (e.g. A15). Bare Samsung codes
+        # are common, but an explicitly named different family owns its model.
+        if not (parsed.device_model.startswith(("galaxy ", "samsung ")) and _OTHER_FAMILY_MODEL.search(cleaned)):
+            return True
+        if re.search(rf"\b(?:samsung(?: galaxy)?|galaxy) {re.escape(requested)}\b", cleaned):
+            return True
+    return _shared_model_list_matches(title, requested)
 
 
 def classify_quality(title: str, part_category: str) -> tuple[str, str]:

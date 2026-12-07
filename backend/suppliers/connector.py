@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import re
 import time
@@ -254,6 +255,8 @@ def _sync_fetch_foneday(
     part_category: str,
     cookie_header: str,
     timeout_sec: float,
+    *,
+    parsed: ParsedQuery | None = None,
 ) -> tuple[int, list[RawProduct], bool, str]:
     """Query Foneday Meilisearch index + authenticated XSRF price/stock endpoints."""
     en_part = {
@@ -269,40 +272,29 @@ def _sync_fetch_foneday(
         "Authorization": f"Bearer {FONEDAY_MEILI_KEY}",
         "Accept": "application/json",
     }
-    m_status, _, m_body = _sync_http_post(
-        FONEDAY_MEILI_URL,
-        "",
-        min(4.0, timeout_sec),
-        json_body={"q": en_query, "filter": 'mainCategoryName = "Parts"', "limit": 25},
-        extra_headers=meili_headers,
-    )
-    if m_status >= 400:
-        return m_status, [], False, f"Erreur Meilisearch Foneday (HTTP {m_status})"
-    try:
-        mdata = json.loads(m_body)
-    except json.JSONDecodeError:
-        return 502, [], False, "Réponse Meilisearch Foneday invalide"
-
-    hits = mdata.get("hits") if isinstance(mdata, dict) else []
-    if not isinstance(hits, list):
-        hits = []
-    if not hits and en_query != device_model:
-        m_status2, _, m_body2 = _sync_http_post(
-            FONEDAY_MEILI_URL,
-            "",
-            min(4.0, timeout_sec),
-            json_body={"q": device_model, "filter": 'mainCategoryName = "Parts"', "limit": 25},
+    hits = []
+    for terms in dict.fromkeys((en_query, device_model)):
+        status, _, body = _sync_http_post(
+            FONEDAY_MEILI_URL, "", min(4.0, timeout_sec),
+            json_body={"q": terms, "filter": 'mainCategoryName = "Parts"', "limit": 25},
             extra_headers=meili_headers,
         )
-        if m_status2 < 400:
-            try:
-                mdata2 = json.loads(m_body2)
-                if isinstance(mdata2, dict) and isinstance(mdata2.get("hits"), list):
-                    hits = mdata2["hits"]
-            except json.JSONDecodeError:
-                pass
+        if status >= 400:
+            return status, [], False, f"Erreur Meilisearch Foneday (HTTP {status})"
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError:
+            return 502, [], False, "Réponse Meilisearch Foneday invalide"
+        candidates = payload.get("hits") if isinstance(payload, dict) else None
+        if isinstance(candidates, list):
+            hits = [
+                h for h in candidates if isinstance(h, dict) and h.get("sku")
+                and (parsed is None or title_matches_query(html.unescape(str(h.get("title") or "")), parsed))
+            ]
+        if hits:
+            break
 
-    skus = [str(h.get("sku") or "").strip() for h in hits if isinstance(h, dict) and h.get("sku")][:25]
+    skus = list(dict.fromkeys(str(h["sku"]).strip() for h in hits))[:25]
     if not skus:
         return 200, [], False, ""
 
@@ -409,14 +401,15 @@ async def fetch_supplier_offers(
     sname = supplier["name"]
     t0 = time.perf_counter()
 
+    if not parsed.has_device_model:
+        return SupplierFetchResult(sid, sname, "empty", "Précisez le modèle de l’appareil", 0, "demo" if demo_mode else "live")
+
     # 1. Check imported local CSV price list for this supplier (ultra-fast <5ms)
     if supplier.get("catalog_count", 0) > 0:
-        rows = db.search_catalog_items(sid, parsed.model_tokens)
+        rows = await asyncio.to_thread(db.search_catalog_items, sid, parsed.model_tokens, parsed=parsed)
         offers: list[dict[str, Any]] = []
         now = time.time()
         for row in rows:
-            if not title_matches_query(row["product_title"], parsed):
-                continue
             tier, label = classify_quality(row["product_title"], parsed.part_category)
             offers.append(
                 {
@@ -791,8 +784,26 @@ async def fetch_supplier_offers(
     else:
         mobilax_cid = None
 
-    raw_products: list[Any] = []
-    seen_raw_keys: set[tuple[str, str]] = set()
+    # Use the same HT threshold to stop a fallback search and to publish offers.
+    # An unpriced hit on the first page must not mask a priced hit on the next.
+    is_ttc = str(supplier.get("price_tax_type", "HT")).upper() == "TTC"
+    divisor = 1.0 + float(db.get_settings().get("tva_rate", "20")) / 100.0 if is_ttc else 1.0
+    matches: dict[tuple[str, str, str], tuple[RawProduct, float]] = {}
+    saw_products = False
+
+    def collect(products: list[RawProduct]) -> None:
+        nonlocal saw_products
+        saw_products = saw_products or bool(products)
+        for product in products:
+            if product.price_ht is None:
+                continue
+            price_ht = round(product.price_ht / divisor, 2) if is_ttc else product.price_ht
+            if not is_plausible_part_price(price_ht, parsed.part_category):
+                continue
+            key = (product.sku, product.title, product.url)
+            if key not in matches and title_matches_query(product.title, parsed):
+                matches[key] = (product, price_ht)
+
     auth_needed = False
     last_error: SupplierFetchResult | None = None
     deadline = time.perf_counter() + max(4.0, timeout_sec + 1.5)
@@ -806,6 +817,7 @@ async def fetch_supplier_offers(
                     parsed.part_category,
                     cookie_header,
                     timeout_sec,
+                    parsed=parsed,
                 ),
                 timeout=timeout_sec + 2.5,
             )
@@ -818,7 +830,7 @@ async def fetch_supplier_offers(
                     latency_ms=int((time.perf_counter() - t0) * 1000),
                     source="live",
                 )
-            raw_products.extend(f_items)
+            collect(f_items)
             auth_needed = f_auth
             if f_err and not f_items and not f_auth:
                 last_error = SupplierFetchResult(
@@ -890,11 +902,7 @@ async def fetch_supplier_offers(
                 parsed_prods, url_auth_needed = parse_melectronique_html(p_body, base_m)
                 if url_auth_needed:
                     post_saw_auth_hint = True
-                for p in parsed_prods:
-                    k = (p.title, p.url)
-                    if k not in seen_raw_keys:
-                        seen_raw_keys.add(k)
-                        raw_products.append(p)
+                collect(parsed_prods)
         except (asyncio.TimeoutError, urllib3.exceptions.TimeoutError):
             last_error = SupplierFetchResult(
                 supplier_id=sid,
@@ -914,13 +922,7 @@ async def fetch_supplier_offers(
                 source="live",
             )
 
-        has_match = any(
-            p.price_ht is not None
-            and is_plausible_part_price(p.price_ht, parsed.part_category)
-            and title_matches_query(p.title, parsed)
-            for p in raw_products
-        )
-        if not has_match:
+        if not matches:
             slug_candidates: list[str] = []
             for slug_src in (parsed.device_model, parsed.model_phrase):
                 s_val = slug_src.strip().replace(" ", "-")
@@ -962,28 +964,19 @@ async def fetch_supplier_offers(
                         source="live",
                     )
                 parsed_prods, url_auth_needed = parse_melectronique_html(g_body, base_m)
-                for p in parsed_prods:
-                    k = (p.title, p.url)
-                    if k not in seen_raw_keys:
-                        seen_raw_keys.add(k)
-                        raw_products.append(p)
+                collect(parsed_prods)
                 if url_auth_needed:
                     auth_needed = True
                     break
-                if any(
-                    p.price_ht is not None
-                    and is_plausible_part_price(p.price_ht, parsed.part_category)
-                    and title_matches_query(p.title, parsed)
-                    for p in raw_products
-                ):
+                if matches:
                     break
-            if not raw_products and post_saw_auth_hint:
+            if not saw_products and post_saw_auth_hint:
                 auth_needed = True
     else:
         for target_url in candidate_urls:
             remaining = deadline - time.perf_counter()
             if remaining <= 0.4:
-                if not raw_products and last_error is None:
+                if not saw_products and last_error is None:
                     last_error = SupplierFetchResult(
                         supplier_id=sid,
                         supplier_name=sname,
@@ -1120,31 +1113,15 @@ async def fetch_supplier_offers(
                     except Exception:
                         pass
 
+            collect(parsed_prods)
             if url_auth_needed:
                 auth_needed = True
-                for p in parsed_prods:
-                    k = (p.title, p.url)
-                    if k not in seen_raw_keys:
-                        seen_raw_keys.add(k)
-                        raw_products.append(p)
                 break
-            if parsed_prods:
-                for p in parsed_prods:
-                    k = (p.title, p.url)
-                    if k not in seen_raw_keys:
-                        seen_raw_keys.add(k)
-                        raw_products.append(p)
-                has_match = any(
-                    p.price_ht is not None
-                    and is_plausible_part_price(p.price_ht, parsed.part_category)
-                    and title_matches_query(p.title, parsed)
-                    for p in raw_products
-                )
-                if has_match:
-                    break
+            if matches:
+                break
 
     elapsed = int((time.perf_counter() - t0) * 1000)
-    if not raw_products and not auth_needed and last_error is not None:
+    if not saw_products and not auth_needed and last_error is not None:
         return last_error
 
     if auth_needed:
@@ -1163,18 +1140,9 @@ async def fetch_supplier_offers(
         )
 
     now = time.time()
-    is_ttc_supplier = str(supplier.get("price_tax_type", "HT")).upper() == "TTC"
-    tva_divisor = 1.0 + float(db.get_settings().get("tva_rate", "20")) / 100.0
     offers = []
-    for prod in raw_products:
-        if prod.price_ht is None:
-            continue
-        if not title_matches_query(prod.title, parsed):
-            continue
+    for prod, normalized_ht in matches.values():
         tier, label = classify_quality(prod.title, parsed.part_category)
-        normalized_ht = round(prod.price_ht / tva_divisor, 2) if is_ttc_supplier else prod.price_ht
-        if not is_plausible_part_price(normalized_ht, parsed.part_category):
-            continue
         offers.append(
             {
                 "supplier_id": sid,

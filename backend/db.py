@@ -15,6 +15,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from backend.classifier import MIN_PART_PRICE_HT, ParsedQuery, is_plausible_part_price, title_matches_query
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("REPAIR_PRICE_DATA_DIR", str(BASE_DIR / "data")))
 SESSIONS_DIR = DATA_DIR / "sessions"
@@ -549,8 +551,8 @@ def init_db(db_path: Path | None = None) -> None:
                 updated_at REAL NOT NULL
             );
 
-            CREATE INDEX IF NOT EXISTS idx_catalog_supplier
-                ON catalog_items (supplier_id);
+            CREATE INDEX IF NOT EXISTS idx_catalog_supplier_price
+                ON catalog_items (supplier_id, price_ht);
 
             CREATE TABLE IF NOT EXISTS search_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1738,24 +1740,41 @@ def search_catalog_items(
     tokens: list[str],
     limit: int = 40,
     db_path: Path | None = None,
+    *,
+    parsed: ParsedQuery | None = None,
 ) -> list[dict[str, Any]]:
-    if not tokens:
+    if not tokens or limit == 0:
         return []
-    where_clauses = " AND ".join("LOWER(product_title) LIKE ?" for _ in tokens)
-    params: list[Any] = [supplier_id] + [f"%{t.lower()}%" for t in tokens] + [limit]
+    # Raw SQL terms are only a shortlist. A literal "plus" would miss "S24+",
+    # and the frontend's "iPhone SE 2020 (SE2)" can appear as just "iPhone SE2".
+    if parsed:
+        if parsed.model_phrase.startswith("iphone se"):
+            tokens = ["iphone", "se"]
+        else:
+            tokens = [t for t in tokens if t not in {"plus", "xiaomi"}]
+    clauses = ["supplier_id = ?"]
+    params: list[Any] = [supplier_id]
+    if parsed:
+        clauses.append("price_ht >= ?")
+        params.append(MIN_PART_PRICE_HT[parsed.part_category])
+    for token in tokens:
+        clauses.append("product_title LIKE ?")
+        params.append(f"%{token}%")
     with get_conn(db_path) as conn:
         rows = conn.execute(
-            f"""
-            SELECT * FROM catalog_items
-            WHERE supplier_id = ? AND {where_clauses}
-            ORDER BY price_ht ASC
-            LIMIT ?
-            """,
+            f"SELECT * FROM catalog_items WHERE {' AND '.join(clauses)} ORDER BY price_ht, id",
             params,
-        ).fetchall()
+        )
         out = []
-        for r in rows:
-            d = dict(r)
-            d["in_stock"] = bool(d["in_stock"])
-            out.append(d)
+        for row in rows:
+            if parsed and not (
+                is_plausible_part_price(row["price_ht"], parsed.part_category)
+                and title_matches_query(row["product_title"], parsed)
+            ):
+                continue
+            item = dict(row)
+            item["in_stock"] = bool(item["in_stock"])
+            out.append(item)
+            if len(out) == limit:
+                break
         return out
