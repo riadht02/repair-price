@@ -56,6 +56,55 @@ class TestRepairPriceCore(unittest.TestCase):
         self.assertFalse(title_matches_query("Batterie Galaxy S22 Plus (S906B)", q_bat))
         self.assertFalse(title_matches_query("Cache batterie Samsung Galaxy S22 Ultra", q_bat))
 
+    def test_explicit_shared_supplier_model_lists(self) -> None:
+        from backend.classifier import parse_query, title_matches_query
+
+        cases = [
+            ("Ecran Complet iPhone 12/12 Pro (ReLife)", "écran", ("iPhone 12", "iPhone 12 Pro"),
+             ("iPhone 12 Mini", "iPhone 12 Pro Max")),
+            ("Ecran Complete LCD iPhone 12, 12 Pro - ZY INCELL | APPLE", "écran",
+             ("iPhone 12", "iPhone 12 Pro"), ("iPhone 13",)),
+            ("Batterie iPhone 12 Pro / Apple iPhone 12 (Ti)", "batterie",
+             ("iPhone 12", "iPhone 12 Pro"), ("iPhone 12 Mini",)),
+            ("Batterie S20 FE/S20 FE 5G/A52/A52S 5G (G780F/G781F/A525F/A526B/A528B)", "batterie",
+             ("Galaxy S20 FE", "Galaxy S20 FE 5G", "Galaxy A52", "Galaxy A52s 5G"),
+             ("Galaxy S20", "Galaxy A52s 4G")),
+            ("Ecran Complet Noir Galaxy A52 4G/5G (A525F/A526B)", "écran",
+             ("Galaxy A52 4G", "Galaxy A52 5G"), ("Galaxy A52s 5G",)),
+            ("Lentille Caméra iPhone 7/8/SE2/SE3", "caméra",
+             ("iPhone 7", "iPhone 8", "iPhone SE 2020 (SE2)", "iPhone SE 2022 (SE3)"), ("iPhone 8 Plus",)),
+            ("Écran iPhone 12 Pro / 12 mois de garantie", "écran", ("iPhone 12 Pro",), ("iPhone 12",)),
+            ("Écran iPhone 12 / Pro Max", "écran", (), ("iPhone 12", "iPhone 12 Pro")),
+            ("Adhésif écran iPhone 12/12 Pro", "écran", (), ("iPhone 12", "iPhone 12 Pro")),
+            ("Batterie iPhone 12/12 Pro", "écran", (), ("iPhone 12", "iPhone 12 Pro")),
+        ]
+        for title, part, listed, excluded in cases:
+            for model in (*listed, *excluded):
+                with self.subTest(title=title, model=model):
+                    self.assertEqual(title_matches_query(title, parse_query(f"{part} {model}")), model in listed)
+
+    def test_supplier_search_returns_shared_screen_for_each_model(self) -> None:
+        from unittest.mock import patch
+
+        from backend import db
+        from backend.classifier import parse_query
+        from backend.suppliers import connector
+
+        title = "Écran Complet iPhone 12/12 Pro Soft OLED"
+        products = [
+            {"title": title, "price": "29.90", "url": "/products/shared-screen"},
+            {"title": "Écran Complet iPhone 12 Mini Soft OLED", "price": "29.90", "url": "/products/mini"},
+        ]
+        response = (200, "application/json", json.dumps({"products": products}))
+        db.save_session_cookies("deshgsm", cookie_header="session=test")
+        supplier = db.get_supplier("deshgsm")
+        with patch.object(connector, "_sync_http_get", return_value=response):
+            for model in ("iPhone 12", "iPhone 12 Pro"):
+                with self.subTest(model=model):
+                    result = asyncio.run(connector.fetch_supplier_offers(supplier, parse_query(f"écran {model}")))
+                    self.assertEqual(result.status, "ok")
+                    self.assertEqual([offer["product_title"] for offer in result.offers], [title])
+
     def test_quality_classification_real_french_supplier_titles(self) -> None:
         from backend.classifier import classify_quality
 

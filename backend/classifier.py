@@ -119,6 +119,30 @@ BRAND_ALIASES = {
     "realme": {"realme"},
 }
 
+OPTIONAL_MODEL_BRANDS = {"apple", "samsung", "galaxy", "xiaomi", "google", "motorola"}
+
+# Keep model separators until compatibility has been read from the title.
+_MODEL_LIST_SEPARATOR = re.compile(r"[/,&;|]|\b(?:et|and)\b", re.IGNORECASE)
+_MODEL_BRANDS = "|".join(sorted(set().union(*BRAND_ALIASES.values())))
+_MODEL_FAMILY = rf"(?:{_MODEL_BRANDS})(?: [a-z]+){{0,2}}"
+_MODEL_NUMBER = r"(?:[a-z]{0,2}[1-9]\d{0,2}[a-z]{0,2}|x[rs]?|se(?: ?[23]| 202[02])?)"
+_MODEL_SUFFIX = rf"(?: (?:{'|'.join(sorted(VARIANT_MODIFIERS | {'4g', '5g'}))})\b)*"
+# A bare number followed by units is often a warranty period or a spec after a slash.
+_NOT_A_SPEC = r"(?! (?:\d+|ans?|mois|years?|months?|hz|mm|w|pouces?|inches)\b)"
+_MODEL_LIST = re.compile(
+    rf"\b(?:{_MODEL_FAMILY} {_MODEL_NUMBER}|[a-z][1-9]\d{{0,2}}[a-z]?)\b{_MODEL_SUFFIX}"
+    rf"(?: / (?:(?:{_MODEL_FAMILY} )?{_MODEL_NUMBER}|[45]g)\b{_NOT_A_SPEC}{_MODEL_SUFFIX})+"
+)
+_LISTED_MODEL = re.compile(rf"(?:(?P<family>{_MODEL_FAMILY}) )?(?P<model>{_MODEL_NUMBER}{_MODEL_SUFFIX})")
+_IPHONE_SE_ALIASES = {
+    "iphone se2": "iphone se 2020",
+    "iphone se 2": "iphone se 2020",
+    "iphone se 2020 se2": "iphone se 2020",
+    "iphone se3": "iphone se 2022",
+    "iphone se 3": "iphone se 2022",
+    "iphone se 2022 se3": "iphone se 2022",
+}
+
 STOP_WORDS = {
     "de",
     "du",
@@ -394,8 +418,7 @@ def parse_query(raw_query: str) -> ParsedQuery:
 
     # Remove redundant generic brand words from strict matching if model line is explicit
     # e.g., "samsung galaxy s22 ultra" -> keep "s22", "ultra" as core tokens (brand optional in supplier titles)
-    optional_brands = {"apple", "samsung", "galaxy", "xiaomi", "google", "motorola"}
-    core_tokens = [t for t in tokens if t not in optional_brands]
+    core_tokens = [t for t in tokens if t not in OPTIONAL_MODEL_BRANDS]
     if not core_tokens:
         core_tokens = tokens
 
@@ -433,8 +456,42 @@ def parse_query(raw_query: str) -> ParsedQuery:
     )
 
 
+def _shared_model_list_matches(title: str, model_phrase: str) -> bool:
+    segments = _MODEL_LIST_SEPARATOR.split(title)
+    if len(segments) < 2:
+        return False
+
+    requested = _IPHONE_SE_ALIASES.get(model_phrase, model_phrase)
+    model_title = " / ".join(normalize_text(segment) for segment in segments)
+    for phrase in MARKETING_VARIANT_PHRASES:
+        model_title = model_title.replace(phrase, " ")
+    model_title = " ".join(model_title.split())
+
+    for group in _MODEL_LIST.finditer(model_title):
+        family: list[str] = []
+        previous_model = ""
+        for entry in group[0].split(" / "):
+            if entry in {"4g", "5g"}:
+                # Galaxy A52 4G/5G abbreviates the second entry to its network suffix.
+                if not previous_model.endswith((" 4g", " 5g")):
+                    continue
+                model = f"{previous_model.rsplit(' ', 1)[0]} {entry}"
+            else:
+                match = _LISTED_MODEL.fullmatch(entry)
+                if match is None:
+                    continue
+                if match["family"]:
+                    family = [token for token in match["family"].split() if token not in OPTIONAL_MODEL_BRANDS]
+                model = match["model"]
+            previous_model = model
+            listed = " ".join([*family, model])
+            if _IPHONE_SE_ALIASES.get(listed, listed) == requested:
+                return True
+    return False
+
+
 def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
-    """Strictly verify that a supplier product title matches the requested part & exact contiguous model variant."""
+    """Verify the part category and match an exact model, including explicit compatibility lists."""
     norm_title = normalize_text(title)
     if not norm_title:
         return False
@@ -499,6 +556,9 @@ def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
     elif parsed.part_category == "camera":
         if not any(k in norm_title for k in ("camera", "lentille", "photo")):
             return False
+
+    if _shared_model_list_matches(title, parsed.model_phrase):
+        return True
 
     # 3. Strip marketing phrases ("premium plus", "eco fix plus") before model/variant matching
     cleaned_for_model = norm_title
