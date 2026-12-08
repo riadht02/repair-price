@@ -462,6 +462,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    margin-top: auto;
     padding: 8px 10px;
     border-radius: 9px;
     background: var(--wb-navy-deep);
@@ -607,8 +608,21 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    margin-top: auto;
     padding-top: 2px;
+  }
+
+  @supports (grid-template-rows: subgrid) {
+    /* Share the header, price and footer heights across each row of cards. */
+    .tier-card {
+      display: grid;
+      grid-row: span 3;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: subgrid;
+    }
+
+    .tier-hero-band {
+      margin-top: 0;
+    }
   }
 
   .tier-inspect-btn {
