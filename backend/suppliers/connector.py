@@ -25,6 +25,8 @@ from backend.suppliers.traffic import SupplierPool, SupplierPaused, retry_time, 
 from backend.suppliers.parsers import (
     RawProduct,
     detect_bot_challenge,
+    detect_login_gate,
+    detect_login_page,
     parse_doofinder_json,
     parse_foneday_json,
     parse_melectronique_html,
@@ -176,7 +178,7 @@ def _sync_http_get(
         ),
     )
     content_type = resp.headers.get("Content-Type", "")
-    body = resp.data.decode("utf-8", errors="replace")
+    body = (resp.data or b"").decode("utf-8", errors="replace")
     return int(resp.status), content_type, body
 
 
@@ -219,7 +221,7 @@ def _sync_http_post(
         ),
     )
     content_type = resp.headers.get("Content-Type", "")
-    body = resp.data.decode("utf-8", errors="replace")
+    body = (resp.data or b"").decode("utf-8", errors="replace")
     return int(resp.status), content_type, body
 
 
@@ -315,9 +317,11 @@ def _sync_fetch_foneday(
                 },
                 timeout=urllib3.Timeout(connect=3.0, read=min(3.5, timeout_sec), total=min(4.5, timeout_sec + 1.0)),
             )
-            home_body = home_resp.data.decode("utf-8", errors="replace")
+            home_body = (home_resp.data or b"").decode("utf-8", errors="replace")
             if detect_bot_challenge(home_body, int(home_resp.status)):
                 return 403, [], False, "cloudflare"
+            if home_resp.status == 401 or detect_login_page(home_body):
+                return 401, [], True, "Session Foneday expirée — reconnectez-vous."
             set_cookies = (
                 home_resp.headers.getlist("Set-Cookie")
                 if hasattr(home_resp.headers, "getlist")
@@ -354,8 +358,8 @@ def _sync_fetch_foneday(
     )
     if p_status in (403, 429) or detect_bot_challenge(p_body, p_status):
         return 403, [], False, "cloudflare"
-    if p_status == 401:
-        return p_status, [], True, f"Session Foneday expirée ou CSRF invalide (HTTP {p_status})"
+    if p_status == 401 or (p_status == 200 and (detect_login_page(p_body) or detect_login_gate(p_body))):
+        return 401, [], True, "Session Foneday expirée ou CSRF invalide — reconnectez-vous."
     if p_status >= 400:
         return p_status, [], False, f"Erreur tarif Foneday (HTTP {p_status})"
 
@@ -398,7 +402,10 @@ async def fetch_supplier_offers(
     timeout_sec: float = 6.0,
     demo_mode: bool = False,
 ) -> SupplierFetchResult:
-    with supplier_scope(supplier["id"], supplier["base_url"], timeout_sec + 3, supplier.get("session_epoch", 0)):
+    with supplier_scope(
+        supplier["id"], supplier["base_url"], timeout_sec + 3, supplier.get("session_epoch", 0),
+        login_url=supplier.get("login_url", "") if supplier.get("requires_auth") else "",
+    ):
         try:
             result = await _fetch_supplier_offers(supplier, parsed, timeout_sec=timeout_sec, demo_mode=demo_mode)
             if result.source != "live" or (result.status == "ok" and result.offers):
@@ -633,7 +640,7 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
             if st_p in (403, 429) or detect_bot_challenge(html_p, st_p):
                 blocked_count += 1
                 continue
-            if st_p == 401:
+            if st_p == 401 or (st_p == 200 and detect_login_page(html_p)):
                 auth_error_count += 1
                 continue
             if st_p == 200:
@@ -664,6 +671,8 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
                     )
                 elif info["price_ht"] is not None and not info["is_pro"]:
                     guest_price_count += 1
+                elif detect_login_gate(html_p):
+                    auth_error_count += 1
 
         elapsed = int((time.perf_counter() - t0) * 1000)
         if offers:
@@ -690,7 +699,7 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
                 supplier_id=sid,
                 supplier_name=sname,
                 status="auth_required",
-                message="Session Pro Tout-Pour-Phone expirée (prix public détecté) — reconnectez votre compte Pro",
+                message="Session Pro Tout-Pour-Phone refusée — reconnectez votre compte Pro.",
                 latency_ms=elapsed,
                 source="live",
             )
@@ -911,7 +920,7 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
                     latency_ms=int((time.perf_counter() - t0) * 1000),
                     source="live",
                 )
-            if p_status == 401:
+            if p_status == 401 or (p_status == 200 and detect_login_page(p_body)):
                 return SupplierFetchResult(
                     supplier_id=sid,
                     supplier_name=sname,
@@ -976,7 +985,7 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
                         latency_ms=int((time.perf_counter() - t0) * 1000),
                         source="live",
                     )
-                if g_status == 401:
+                if g_status == 401 or (g_status == 200 and detect_login_page(g_body)):
                     return SupplierFetchResult(
                         supplier_id=sid,
                         supplier_name=sname,

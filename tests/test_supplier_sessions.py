@@ -1,7 +1,9 @@
 """Supplier session lifecycle and request limits, using local data and fake suppliers."""
 import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import formatdate
+import json
 from pathlib import Path
 import tempfile
 import threading
@@ -13,8 +15,13 @@ import urllib3
 
 from backend import db
 from backend.classifier import parse_query
+from backend.search_engine import stream_search_events
 from backend.suppliers import auth, connector
 from backend.suppliers.traffic import SupplierPaused, SupplierPool, retry_time, supplier_scope
+
+
+LOGIN_FORM = '<form action="/connexion"><input type="email"><input type="password"></form>'
+LOGIN_PAGE = '<main><h1>Identifiez-vous</h1>' + LOGIN_FORM + '</main>'
 
 
 class SupplierSessionTests(unittest.TestCase):
@@ -27,6 +34,137 @@ class SupplierSessionTests(unittest.TestCase):
         self.addCleanup(paths.stop)
         db.init_db()
         self.shop = db.get_supplier("utopya")
+
+    def test_lcd_phone_guest_search_requires_pro_session(self):
+        shop = db.get_supplier("lcd_phone")
+        db.save_session_cookies(shop["id"], cookie_header="sid=stale")
+        guest_page = """
+        <main>
+          <h1>Recherche : « iphone 13 »</h1>
+          <span class="bt">Prix et stock réservés aux professionnels</span>
+          <a href="/fr/connexion">Se connecter</a>
+        </main>
+        """
+        response = (200, "text/html", guest_page)
+        with patch.object(connector, "_sync_http_get", return_value=response):
+            result = asyncio.run(connector.fetch_supplier_offers(shop, parse_query("écran iPhone 13")))
+        self.assertEqual(result.status, "auth_required")
+        self.assertEqual(result.offers, [])
+        with patch.object(auth, "_sync_http_get", return_value=response):
+            check = auth._sync_verify_supplier_session(shop)
+        self.assertEqual(check["session_state"], "expired")
+
+    def test_lcd_phone_live_search_reads_pro_prices_and_availability(self):
+        shop = db.get_supplier("lcd_phone")
+        db.save_session_cookies(shop["id"], cookie_header="sid=pro")
+        page = """
+        <div id="js-product-list">
+          <div class="product-miniature js-product-miniature" data-id-product="11940">
+            <article class="product-container product-style">
+              <h5 class="product-name"><a href="/fr/pieces/zy.html">Ecran iPhone 13 (Incell) ZY</a></h5>
+              <div class="product-availability"><span class="available">1459 En stock</span></div>
+              <div class="product-price-and-shipping">
+                <span>Prix catalogue 15,13&nbsp;€</span>
+                <span class="price product-price" aria-label="Prix">11,50&nbsp;€</span>
+              </div>
+            </article>
+          </div>
+          <div class="product-miniature js-product-miniature" data-id-product="42888">
+            <article class="product-container product-style">
+              <h5 class="product-name"><a href="/fr/pieces/dd.html">Ecran iPhone 13 (Soft OLED) DD</a></h5>
+              <div class="product-availability"><span class="lcd-reassort">Arrivage ≈ 12/2026</span></div>
+              <div class="product-price-and-shipping">
+                <span>Prix catalogue 36,45&nbsp;€</span>
+                <span class="price product-price" aria-label="Prix">27,70&nbsp;€</span>
+                <button class="add-to-cart" style="display: none">Ajouter au panier</button>
+              </div>
+            </article>
+          </div>
+        </div>
+        """
+        response = (200, "text/html", page)
+        with patch.object(connector, "_sync_http_get", return_value=response) as request:
+            result = asyncio.run(connector.fetch_supplier_offers(shop, parse_query("écran iPhone 13")))
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(request.call_args.args[1], "sid=pro")
+        self.assertEqual(
+            [(offer["sku"], offer["price_ht"], offer["in_stock"]) for offer in result.offers],
+            [("11940", 11.50, True), ("42888", 27.70, False)],
+        )
+        with patch.object(auth, "_sync_http_get", return_value=response):
+            check = auth._sync_verify_supplier_session(shop)
+        self.assertEqual(check["priced_count"], 2)
+
+    def test_live_search_distinguishes_login_gate_from_empty_for_every_b2b_supplier(self):
+        shops = [shop for shop in db.list_suppliers() if shop["requires_auth"]]
+        with db.get_conn() as conn:
+            conn.execute("UPDATE suppliers SET enabled = requires_auth")
+        for shop in shops:
+            if shop["id"] == "mobilax":
+                payload = base64.urlsafe_b64encode(json.dumps({"id": 13, "exp": time.time() + 600}).encode())
+                token = f'eyJhbGciOiJIUzI1NiJ9.{payload.decode().rstrip("=")}.testsignature'
+                db.save_session_cookies(shop["id"], bearer_token=token, customer_id=13)
+            else:
+                db.save_session_cookies(shop["id"], cookie_header="sid=fixture; XSRF-TOKEN=fixture")
+
+        empty_page = (
+            '<header><span>Connectez-vous pour voir le prix</span>' + LOGIN_FORM + '</header>'
+            '<main><h1>Résultats de la recherche</h1><p>Aucun produit.</p></main>'
+        )
+
+        async def search_statuses():
+            statuses = {}
+            async for event in stream_search_events("écran iPhone 13", force_refresh=True, mode="live"):
+                if event.startswith("event: supplier_update\n"):
+                    result = json.loads(event.split("\ndata: ", 1)[1])
+                    statuses[result["supplier_id"]] = (result["status"], result["offers_added"])
+            return statuses
+
+        for case, response_status, page, expected in (
+            ("empty", 200, empty_page, "empty"),
+            ("password page", 200, LOGIN_PAGE, "auth_required"),
+            ("hidden prices", 200, '<main>Connectez-vous pour voir le prix</main>', "auth_required"),
+            ("unauthorized", 401, "", "auth_required"),
+        ):
+            def serve(_manager, _method, url, **_kwargs):
+                payload = None
+                if "doofinder.com" in url:
+                    payload = {"results": [] if case == "empty" else [{
+                        "title": "Ecran OLED iPhone 13", "link": "/pieces/ecran-iphone-13.html", "price": 54.0,
+                    }]}
+                elif url == connector.FONEDAY_MEILI_URL:
+                    payload = {"hits": [] if case == "empty" else [{"sku": "S13", "title": "Ecran OLED iPhone 13"}]}
+                elif "apiv2.mobilax.fr" in url and case == "empty":
+                    payload = {"data": {"products": []}}
+                if payload is not None:
+                    return urllib3.HTTPResponse(status=200, headers={"Content-Type": "application/json"},
+                                                body=json.dumps(payload).encode())
+                return urllib3.HTTPResponse(status=response_status, headers={"Content-Type": "text/html"},
+                                            body=page.encode())
+
+            for shop in shops:
+                db.update_supplier_runtime(shop["id"], "session_active")
+            with self.subTest(case=case), patch.object(urllib3.PoolManager, "request", autospec=True, side_effect=serve):
+                self.assertEqual(asyncio.run(search_statuses()), {shop["id"]: (expected, 0) for shop in shops})
+                state = "active" if case == "empty" else "expired"
+                self.assertEqual({shop["session_state"] for shop in db.list_suppliers() if shop["enabled"]}, {state})
+
+    def test_login_redirects_and_forbidden_login_pages_do_not_pause_b2b(self):
+        shop = db.get_supplier("utopya")
+        db.save_session_cookies(shop["id"], cookie_header="sid=fixture")
+        url = shop["base_url"] + "/catalogsearch/result/?q=iphone+13"
+        with supplier_scope(shop["id"], shop["base_url"], 2, shop["session_epoch"], login_url=shop["login_url"]):
+            for method in ("GET", "POST"):
+                redirect = urllib3.HTTPResponse(status=302, headers={"Location": "/customer/account/login/?back=search"})
+                with self.subTest(method=method), patch.object(urllib3.PoolManager, "request", return_value=redirect) as wire:
+                    response = SupplierPool().request(method, url, headers={"Cookie": "sid=fixture"})
+                    self.assertEqual(response.status, 401)
+                    wire.assert_called_once()
+            forbidden = urllib3.HTTPResponse(status=403, body=LOGIN_PAGE.encode())
+            with patch.object(urllib3.PoolManager, "request", return_value=forbidden):
+                response = SupplierPool().request("GET", url, headers={"Cookie": "sid=fixture"})
+                self.assertEqual(response.status, 401)
+        self.assertEqual(db.supplier_pause_until(shop["id"]), 0)
 
     def test_denial_pauses_search_verify_and_browser_but_keeps_local_prices(self):
         sid = self.shop["id"]
