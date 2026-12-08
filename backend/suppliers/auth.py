@@ -27,6 +27,7 @@ from backend.suppliers.connector import (
 from backend.suppliers.parsers import (
     detect_bot_challenge,
     detect_login_gate,
+    detect_login_page,
     parse_doofinder_json,
     parse_tout_pour_phone_product_html,
 )
@@ -373,6 +374,8 @@ def _probe_supplier(
             return result("blocked", msg)
         if status_code >= 400:
             return result(_http_status(status_code), f"Vérification suspendue (HTTP {status_code}).")
+        if detect_login_page(body):
+            return result("session_expired", "Connexion au compte professionnel requise.")
 
         tva_divisor = 1.0 + float(db.get_settings().get("tva_rate", "20")) / 100.0
         info = parse_tout_pour_phone_product_html(body, public_ttc=public_ttc, tva_divisor=tva_divisor)
@@ -473,7 +476,10 @@ def _probe_supplier(
 def _sync_verify_supplier_session(supplier, timeout_sec=6.0, *, persist=True):
     sid = supplier["id"]
     started = time.monotonic()
-    with supplier_scope(sid, supplier["base_url"], timeout_sec + 3, supplier.get("session_epoch", 0)):
+    with supplier_scope(
+        sid, supplier["base_url"], timeout_sec + 3, supplier.get("session_epoch", 0),
+        login_url=supplier.get("login_url", "") if supplier.get("requires_auth") else "",
+    ):
         if db.supplier_pause_until(sid) > time.time():
             return _check_result(supplier, "blocked", "Requêtes en pause à la demande du fournisseur.", started)
         try:

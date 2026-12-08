@@ -7,7 +7,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 
 @dataclass
@@ -34,8 +34,14 @@ LOGIN_GATE_MARKERS = (
     "premium-product-card__guest",
     "prix reserves aux professionnels",
     "prix réservés aux professionnels",
+    "prix et stock réservés aux professionnels",
     "login to see price",
     "veuillez vous connecter pour voir les tarifs",
+)
+
+_LOGIN_LAYOUT = re.compile(
+    r'<(header|footer|nav|dialog|script|style|template|noscript)\b[^>]*>.*?</\1\s*>',
+    re.IGNORECASE | re.DOTALL,
 )
 
 BOT_CHALLENGE_MARKERS = (
@@ -134,8 +140,30 @@ def detect_bot_challenge(body: str, status_code: int) -> bool:
 
 
 def detect_login_gate(body: str) -> bool:
-    low = body.lower()
-    return any(m in low for m in LOGIN_GATE_MARKERS)
+    content = html.unescape(_LOGIN_LAYOUT.sub("", body)).lower().replace("\xa0", " ")
+    return any(marker in content for marker in LOGIN_GATE_MARKERS)
+
+
+def detect_login_page(body: str) -> bool:
+    """Recognize a dedicated sign-in page even when it says nothing about prices."""
+    password_input = r'''<input\b[^>]*\s+type\s*=\s*(?:"password"|'password'|password(?=[\s/>]))'''
+    if not re.search(password_input, body, re.IGNORECASE):
+        return False
+    page = _LOGIN_LAYOUT.sub("", body)
+    forms = re.findall(r'<form\b[^>]*>.*?</form\s*>', page, re.IGNORECASE | re.DOTALL)
+    if not any(re.search(password_input, form, re.IGNORECASE) for form in forms):
+        return False
+
+    login_title = re.compile(
+        r"^(?:connexion|authentification|identifiez[- ]vous|se connecter|"
+        r"veuillez vous connecter|s['’]identifier|acc[eè]s [àa] (?:votre|mon) compte|sign[ -]?in|log[ -]?in)\b",
+        re.IGNORECASE,
+    )
+    headings = re.findall(r'<h1\b[^>]*>(.*?)</h1\s*>', page, re.IGNORECASE | re.DOTALL)
+    if headings:
+        return bool(login_title.search(strip_tags(headings[0])))
+    title = re.search(r'<title\b[^>]*>(.*?)</title\s*>', page, re.IGNORECASE | re.DOTALL)
+    return bool(title and login_title.search(strip_tags(title.group(1))))
 
 
 def _extract_block_sku(block: str) -> str:
@@ -267,7 +295,8 @@ def parse_mobilax_html(body: str, base_url: str) -> tuple[list[RawProduct], bool
         sku = _extract_block_sku(block)
         out.append(RawProduct(title=title, price_ht=price_val, url=href, sku=sku, in_stock=in_stock))
 
-    has_connexion_btn = ">connexion<" in body.lower() or 'href="/login"' in body.lower()
+    content = _LOGIN_LAYOUT.sub("", body).lower()
+    has_connexion_btn = ">connexion<" in content or 'href="/login"' in content
     auth_needed = (detect_login_gate(body) or has_connexion_btn) and (
         not out or all(p.price_ht is None for p in out)
     )
@@ -786,6 +815,44 @@ def parse_magento_html(body: str, base_url: str) -> tuple[list[RawProduct], bool
     return out, auth_needed
 
 
+def _parse_lcd_phone_cards(results: str, base_url: str) -> list[RawProduct]:
+    products: list[RawProduct] = []
+    cards = re.split(
+        r'(?=<div\b[^>]*class="[^"<>]*\bjs-product-miniature\b[^"<>]*")',
+        results, flags=re.IGNORECASE,
+    )
+    for raw_card in cards[1:50]:
+        card = _trim_card_block(raw_card, "article")
+        link = re.search(
+            r'<h5\b[^>]*class="[^"<>]*\bproduct-name\b[^"<>]*"[^>]*>\s*<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+            card, re.IGNORECASE | re.DOTALL,
+        )
+        if not link:
+            continue
+        title = strip_tags(link.group(2))
+        if not title:
+            continue
+        # The catalogue price precedes the discounted professional price.
+        price = re.search(
+            r'<span\b[^>]*class="[^"<>]*(?<![\w-])product-price(?![\w-])[^"<>]*"[^>]*>(.*?)</span>',
+            card, re.IGNORECASE | re.DOTALL,
+        )
+        availability = re.search(
+            r'<div\b[^>]*class="[^"<>]*\bproduct-availability\b[^"<>]*"[^>]*>(.*?)</div>',
+            card, re.IGNORECASE | re.DOTALL,
+        )
+        # The cart button is also present on out-of-stock cards, where it is hidden.
+        available = availability and re.search(r'\b(?:available|last_remaining_items)\b', availability.group(1))
+        products.append(RawProduct(
+            title=title,
+            price_ht=parse_euro_price(strip_tags(price.group(1))) if price else None,
+            url=urljoin(base_url, html.unescape(link.group(1))),
+            sku=_extract_block_sku(card),
+            in_stock=bool(available),
+        ))
+    return products
+
+
 def parse_prestashop_html(body: str, base_url: str) -> tuple[list[RawProduct], bool]:
     """Parse PrestaShop search results (Tout-Pour-Phone, France Access — scoped to #js-product-list if present)."""
     out: list[RawProduct] = []
@@ -794,6 +861,11 @@ def parse_prestashop_html(body: str, base_url: str) -> tuple[list[RawProduct], b
     js_list_m = re.search(r'<div[^>]*id="js-product-list"[^>]*>(.*)', body, flags=re.IGNORECASE | re.DOTALL)
     if js_list_m:
         scoped = js_list_m.group(1)
+
+    if urlsplit(base_url).hostname in ("lcd-phone.com", "www.lcd-phone.com"):
+        out = _parse_lcd_phone_cards(scoped, base_url)
+        if out:
+            return out, _needs_auth_from_items(body, out)
 
     blocks = re.split(
         r'(?=<article[^>]*class="[^"]*product-miniature[^"]*")',
@@ -1116,6 +1188,8 @@ def parse_supplier_response(
     content_type: str = "",
 ) -> tuple[list[RawProduct], bool]:
     """Dispatch parsing based on supplier platform and response type."""
+    if detect_login_page(body):
+        return [], True
     if "json" in content_type.lower() or body.lstrip().startswith("{"):
         # PrestaShop 1.7/8 returns JSON {"rendered_products": "<html...>"} when Accept includes application/json
         if platform in ("prestashop", "axesspop", "generic"):
@@ -1123,6 +1197,8 @@ def parse_supplier_response(
                 ps_obj = json.loads(body)
                 if isinstance(ps_obj, dict) and isinstance(ps_obj.get("rendered_products"), str):
                     unwrapped = ps_obj["rendered_products"]
+                    if detect_login_page(unwrapped):
+                        return [], True
                     if platform == "axesspop" or "axesspop" in base_url.lower():
                         items, auth = parse_axesspop_html(unwrapped, base_url)
                         if items or auth:

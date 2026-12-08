@@ -2657,13 +2657,13 @@ function updateSessionControls(sup) {
   const color = active ? "green" : isSupplierUnverified(sup) ? "amber" : "red";
   pill.className = `pill pill-${color}`;
   pill.textContent = formatSessionStatusLabel(sup);
-  const busy = pendingSessionActions.has(sup.id);
+  const pending = pendingSessionActions.get(sup.id);
+  const busy = Boolean(pending);
   const paused = sup.session_state === "paused";
-  for (const id of ["launchBrowserLoginBtn", "saveCookieSessionBtn", "testSingleSessionBtn"]) {
-    $("#" + id).disabled = busy || paused;
-  }
+  $("#launchBrowserLoginBtn").disabled = busy || paused;
+  $("#saveCookieSessionBtn").disabled = paused || (busy && pending.endpoint !== "browser-login");
   $("#disconnectSessionBtn").style.display = sup.has_session ? "inline-flex" : "none";
-  $("#testSingleSessionBtn").disabled ||= Boolean(sup.requires_auth && !sup.has_session);
+  $("#testSingleSessionBtn").disabled = busy || paused || Boolean(sup.requires_auth && !sup.has_session);
   $("#launchBrowserLoginBtn").textContent = sup.requires_auth ? "Ouvrir Chrome et me connecter" : "Connecter un compte facultatif";
 }
 
@@ -2671,7 +2671,7 @@ function openSessionModal(sup) {
   state.modalSupplier = sup;
   $("#sessionModalTitle").textContent = sup.name;
   updateSessionControls(sup);
-  $("#sessionFeedback").textContent = pendingSessionActions.get(sup.id) || (sup.session_state === "paused"
+  $("#sessionFeedback").textContent = pendingSessionActions.get(sup.id)?.progress || (sup.session_state === "paused"
     ? formatSessionStatusLabel(sup) : sup.last_message || (sup.requires_auth ? "" : "Ce fournisseur affiche ses prix publiquement."));
   $("#cookieHeaderInput").value = "";
   $("#csvTextInput").value = "";
@@ -2681,25 +2681,33 @@ function openSessionModal(sup) {
 
 async function runSessionAction(endpoint, progress, payload) {
   const sup = state.modalSupplier;
-  if (!sup || pendingSessionActions.has(sup.id) || sup.session_state === "paused") return;
-  pendingSessionActions.set(sup.id, progress);
+  if (!sup || sup.session_state === "paused") return;
+  const pending = pendingSessionActions.get(sup.id);
+  if (pending && !(pending.endpoint === "browser-login" && endpoint === "session")) return;
+  const action = { endpoint, progress };
+  pendingSessionActions.set(sup.id, action);
   updateSessionControls(sup);
   $("#sessionFeedback").textContent = progress;
   try {
     const res = await api(`/api/suppliers/${sup.id}/${endpoint}`, {
       method: "POST", ...(payload ? { body: JSON.stringify(payload) } : {}),
     });
+    if (pendingSessionActions.get(sup.id) !== action) return;
     await loadSuppliers();
-    if (state.modalSupplier?.id !== sup.id) return;
+    if (pendingSessionActions.get(sup.id) !== action || state.modalSupplier?.id !== sup.id) return;
     state.modalSupplier = state.suppliers.find((s) => s.id === sup.id) || sup;
     if (res.needs_cookie_paste) switchModalPane("cookie");
     $("#sessionFeedback").textContent = res.message;
     if (res.active) toast(`${sup.name} · ${res.message}`, "ok");
   } catch (err) {
-    if (state.modalSupplier?.id === sup.id) $("#sessionFeedback").textContent = err.message;
+    if (pendingSessionActions.get(sup.id) === action && state.modalSupplier?.id === sup.id) {
+      $("#sessionFeedback").textContent = err.message;
+    }
   } finally {
-    pendingSessionActions.delete(sup.id);
-    if (state.modalSupplier?.id === sup.id) updateSessionControls(state.modalSupplier);
+    if (pendingSessionActions.get(sup.id) === action) {
+      pendingSessionActions.delete(sup.id);
+      if (state.modalSupplier?.id === sup.id) updateSessionControls(state.modalSupplier);
+    }
   }
 }
 
