@@ -54,7 +54,7 @@ async def stream_search_events(
     rules = db.list_pricing_rules()
     price_trends = db.get_price_trends_30d(parsed.query_key, days=30)
     all_suppliers = db.list_suppliers()
-    active_suppliers = [s for s in all_suppliers if s["enabled"]]
+    active_suppliers = [s for s in all_suppliers if s["enabled"] and not parsed.query_issue]
     use_demo = resolve_demo_mode(mode, active_suppliers, settings.get("demo_mode", "auto"))
 
     yield _sse(
@@ -66,6 +66,8 @@ async def stream_search_events(
             "part_label": parsed.part_label,
             "device_model": parsed.device_model,
             "search_terms": parsed.search_terms,
+            "query_issue": parsed.query_issue,
+            "ipad_screen": {"separate": parsed.ipad_model.separate_display} if parsed.ipad_model else None,
             "mode": "demo" if use_demo else "live",
             "tva_rate": tva_rate,
             "suppliers": [
@@ -81,6 +83,10 @@ async def stream_search_events(
             ],
         },
     )
+
+    if parsed.query_issue:
+        yield _sse("done", {"query_key": parsed.query_key, "total_offers": 0, "tiers": [], "query_issue": parsed.query_issue})
+        return
 
     # Step 1: Instant SQLite cache emission (< 5 ms) before live crawl completes
     offers_by_supplier: dict[str, list[dict[str, Any]]] = {}

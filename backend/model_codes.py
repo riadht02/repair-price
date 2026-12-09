@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from backend.ipad import IPADS_BY_CODE
+
 
 @dataclass(frozen=True)
 class ResolvedModel:
@@ -255,10 +257,7 @@ APPLE_A_NUMBERS: dict[str, str] = {
     "A3084": "iPhone 16 Pro Max", "A3295": "iPhone 16 Pro Max", "A3296": "iPhone 16 Pro Max", "A3297": "iPhone 16 Pro Max",
     "A3212": "iPhone 16e", "A3408": "iPhone 16e", "A3409": "iPhone 16e", "A3410": "iPhone 16e",
     # iPads
-    "A2602": "iPad 9 (2021)", "A2603": "iPad 9 (2021)", "A2604": "iPad 9 (2021)",
-    "A2696": "iPad 10 (2022)", "A2757": "iPad 10 (2022)", "A2777": "iPad 10 (2022)",
-    "A2588": "iPad Air 5", "A2589": "iPad Air 5", "A2591": "iPad Air 5",
-    "A2759": "iPad Pro 11 (2022)", "A2435": "iPad Pro 11 (2022)",
+    **{code: model.name for code, model in IPADS_BY_CODE.items()},
 }
 
 

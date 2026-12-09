@@ -66,6 +66,47 @@ FONEDAY_PRICE_URL = "https://foneday.shop/webshop/quick-search/fetch-article-pri
 FONEDAY_STOCK_URL = "https://foneday.shop/webshop/quick-search/fetch-article-stock-info"
 MELECTRONIQUE_AJAX_URL = "https://m-electronique.fr/globalflexit/ajax/modules/search/ajax_search.php"
 
+# Published model categories surface exact iPad parts when Magento search fills its first page with accessories.
+PIECES2MOBILE_IPAD_CATEGORIES = {
+    "A1395": "ipad-2",
+    "A1416": "ipad-3-nouvel-ipad",
+    "A1458": "ipad-4",
+    "A1822": "ipad-2017-9-7",
+    "A1893": "ipad-2018-9-7-6e-gen-a1893-a1954",
+    "A2197": "ipad-2019-10-2-7e-gen",
+    "A2270": "ipad-2020-10-2-8eme-gen",
+    "A2602": "ipad-2021-10-2-9e-gen",
+    "A2696": "ipad-2022-10-9-10e-gen",
+    "A3354": "ipad-2025-11-11e-gen",
+    "A1474": "ipad-air-a1474-a1475",
+    "A1566": "ipad-air-2-a1566-a1567",
+    "A2152": "ipad-air-3-10-5-2019",
+    "A2316": "ipad-air-4",
+    "A2588": "ipad-air-5-2022",
+    "A2902": "ipad-air-11-2024",
+    "A2898": "ipad-air-13-2024",
+    "A3266": "ipad-air-11-7eme-gen-2025-m3",
+    "A3268": "ipad-air-13-7eme-gen-2025-m3",
+    "A1432": "ipad-mini",
+    "A1489": "ipad-mini-2-a1489-a1490",
+    "A1599": "ipad-mini-3-a1599-a1600",
+    "A1538": "ipad-mini-4-a1538-a1550",
+    "A2133": "ipad-mini-5",
+    "A2567": "ipad-mini-6-2021",
+    "A1673": "ipad-pro-9-7-a1673-a1674-a1675",
+    "A1701": "ipad-pro-10-5",
+    "A2228": "ipad-pro-11-2eme-gen-2020",
+    "A2377": "ipad-pro-11-3eme-gen-2021",
+    "A2759": "ipad-pro-11-4eme-gen-2022",
+    "A1584": "ipad-pro-12-9-a1584-a1652",
+    "A1670": "ipad-pro-12-9-2eme-gen-a1670-a1671",
+    "A1876": "ipad-pro-12-9-3eme-gen",
+    "A2229": "ipad-pro-12-9-2020",
+    "A2378": "ipad-pro-12-9-5eme-gen-2021",
+    "A2436": "ipad-pro-12-9-6eme-gen",
+    "A2925": "ipad-pro-13-2024",
+}
+
 
 @dataclass
 class SupplierFetchResult:
@@ -91,7 +132,7 @@ def build_candidate_urls(supplier: dict[str, Any], parsed: ParsedQuery) -> list[
     template = supplier["search_url"]
     if supplier["id"] == "tout_pour_phone" and "doofinder.com" not in template:
         template = TOUT_POUR_PHONE_DOOFINDER_URL
-    search_url = _format_search_url(template, parsed.search_terms, parsed.device_model)
+    search_url = _format_search_url(template, parsed.search_terms, parsed.supplier_model)
 
     urls: list[str] = []
 
@@ -101,6 +142,10 @@ def build_candidate_urls(supplier: dict[str, Any], parsed: ParsedQuery) -> list[
 
     model_slug = parsed.device_model.replace(" ", "-")
     base = supplier["base_url"].rstrip("/")
+    if supplier["id"] == "pieces2mobile" and parsed.ipad_model:
+        category = PIECES2MOBILE_IPAD_CATEGORIES.get(parsed.ipad_model.codes.split()[0])
+        if category:
+            _add(f"{base}/apple/ipad/{category}.html")
     has_plus = bool(re.search(r"\bplus\b", parsed.device_model))
     is_non_apple_plus = has_plus and not parsed.device_model.startswith(("iphone", "ipad"))
 
@@ -110,8 +155,9 @@ def build_candidate_urls(supplier: dict[str, Any], parsed: ParsedQuery) -> list[
     if supplier["id"] == "deshgsm":
         q_enc = quote_plus(parsed.search_terms)
         _add(f"{base}/search/suggest.json?q={q_enc}&resources[type]=product&resources[limit]=10")
-        if parsed.model_phrase and parsed.model_phrase != parsed.search_terms:
-            m_enc = quote_plus(parsed.model_phrase)
+        model_terms = parsed.supplier_model if parsed.ipad_model else parsed.model_phrase
+        if model_terms and model_terms != parsed.search_terms:
+            m_enc = quote_plus(model_terms)
             _add(f"{base}/search/suggest.json?q={m_enc}&resources[type]=product&resources[limit]=10")
         _add(f"{base}/search?type=product&q={q_enc}&section_id=main-search")
         return urls
@@ -145,7 +191,12 @@ def build_candidate_urls(supplier: dict[str, Any], parsed: ParsedQuery) -> list[
         supplier["id"] in ("france_access", "tout_pour_phone")
         or supplier.get("platform") == "doofinder"
     ) and "{query}" in template:
-        _add(template.replace("{query}", quote_plus(parsed.device_model)))
+        _add(template.replace("{query}", quote_plus(parsed.supplier_model)))
+
+    if parsed.ipad_model:
+        _add(_format_search_url(template, parsed.supplier_model, parsed.supplier_model))
+        code = parsed.ipad_code or parsed.ipad_model.codes.split()[0]
+        _add(_format_search_url(template, code, code))
 
     return urls[:3]
 
@@ -265,6 +316,9 @@ def _sync_fetch_foneday(
     """Query Foneday Meilisearch index + authenticated XSRF price/stock endpoints."""
     en_part = {
         "ecran": "display",
+        "vitre_tactile": "digitizer",
+        "dalle_ipad": "lcd",
+        "bloc_ipad": "display assembly",
         "batterie": "battery",
         "connecteur": "charging port",
         "vitre_arriere": "back cover",
@@ -427,7 +481,8 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
     t0 = time.perf_counter()
 
     if not parsed.has_device_model:
-        return SupplierFetchResult(sid, sname, "empty", "Précisez le modèle de l’appareil", 0, "demo" if demo_mode else "live")
+        return SupplierFetchResult(sid, sname, "empty", parsed.query_issue or "Précisez le modèle de l’appareil",
+                                   0, "demo" if demo_mode else "live")
 
     # 1. Check imported local CSV price list for this supplier (ultra-fast <5ms)
     if supplier.get("catalog_count", 0) > 0:
@@ -844,7 +899,7 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
             f_status, f_items, f_auth, f_err = await asyncio.wait_for(
                 asyncio.to_thread(
                     _sync_fetch_foneday,
-                    parsed.device_model,
+                    parsed.supplier_model,
                     parsed.part_category,
                     cookie_header,
                     timeout_sec,

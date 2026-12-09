@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700;800&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css?v=4.0" />
-  <link rel="stylesheet" href="/static/counter.css?v=4.3" />
+  <link rel="stylesheet" href="/static/counter.css?v=4.4" />
 </head>
 <body>
   <!-- LED Transit Status Ticker (station-m.net signature) -->
@@ -294,6 +294,8 @@
         </div>
       </div>
 
+      <section id="ipadDisplayOptions" class="ipad-display-options tech-only" aria-label="Pièces d’écran iPad" hidden></section>
+
       <div id="resultsWorkspace" class="results-workspace">
         <!-- Colonne latérale fixe : Validation visuelle HD (Face Avant + Face Arrière empilées + Fiche repères rapides) -->
         <aside id="deviceVisualAside" class="device-visual-aside" style="display:none;" aria-label="Validation visuelle du modèle">
@@ -535,6 +537,9 @@
             <label for="simPartCat">Catégorie de pièce</label>
             <select id="simPartCat" class="input">
               <option value="ecran">Écran</option>
+              <option value="vitre_tactile">Vitre tactile iPad</option>
+              <option value="dalle_ipad">Dalle LCD iPad</option>
+              <option value="bloc_ipad">Bloc écran iPad</option>
               <option value="batterie">Batterie</option>
               <option value="connecteur">Connecteur de charge</option>
               <option value="vitre_arriere">Vitre arrière / Châssis</option>
@@ -752,6 +757,9 @@
             <label for="ruleCatInput">Catégorie pièce</label>
             <select id="ruleCatInput" class="input">
               <option value="ecran">Écran</option>
+              <option value="vitre_tactile">Vitre tactile iPad</option>
+              <option value="dalle_ipad">Dalle LCD iPad</option>
+              <option value="bloc_ipad">Bloc écran iPad</option>
               <option value="batterie">Batterie</option>
               <option value="connecteur">Connecteur de charge</option>
               <option value="vitre_arriere">Vitre arrière / Châssis</option>
@@ -849,6 +857,6 @@
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
   <script src="/static/models_catalog.js?v=3.13"></script>
-  <script src="/static/app.js?v=4.4"></script>
+  <script src="/static/app.js?v=4.5"></script>
 </body>
 </html>

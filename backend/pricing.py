@@ -7,6 +7,7 @@ import statistics
 from typing import Any
 
 from backend.classifier import get_quality_meta
+from backend.ipad import IPAD_DISPLAY_PARTS
 
 
 def apply_rounding(amount: float, mode: str) -> float:
@@ -37,11 +38,15 @@ def select_rule(
     # 3. 'autre' + 'all' + HT bracket
     ordered = sorted(rules, key=lambda r: (r.get("sort_order", 100), r.get("id", 0)))
 
-    for want_cat, want_qual in (
+    categories = [
         (part_category, quality_tier),
         (part_category, "all"),
-        ("autre", "all"),
-    ):
+    ]
+    if part_category in IPAD_DISPLAY_PARTS:
+        screen_quality = "premier_prix" if quality_tier == "compatible" else quality_tier
+        categories.extend([("ecran", screen_quality), ("ecran", "all")])
+    categories.append(("autre", "all"))
+    for want_cat, want_qual in categories:
         for rule in ordered:
             if rule["part_category"] == want_cat and rule["quality_tier"] == want_qual:
                 if float(rule["min_ht"]) <= median_ht <= float(rule["max_ht"]):
@@ -87,7 +92,7 @@ def calculate_customer_price(
     shipping_ttc = round(ship_ht * (1.0 + tva_rate / 100.0), 2) if ship_ht > 0 else 0.0
     # Fragile screens carry full warranty/breakage reserve %; smaller parts carry half reserve %
     raw_pct = max(0.0, float(warranty_reserve_pct or 0.0))
-    eff_reserve_pct = raw_pct if part_category == "ecran" else round(raw_pct * 0.5, 2)
+    eff_reserve_pct = raw_pct if part_category == "ecran" or part_category in IPAD_DISPLAY_PARTS else round(raw_pct * 0.5, 2)
     warranty_reserve_eur = round(cost_ttc * (eff_reserve_pct / 100.0), 2) if eff_reserve_pct > 0 else 0.0
 
     net_margin_ttc = round(margin_ttc - shipping_ttc - warranty_reserve_eur, 2)

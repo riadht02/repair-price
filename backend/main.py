@@ -22,6 +22,7 @@ from backend import db
 
 logger = logging.getLogger("station_m.api")
 from backend.classifier import PART_LABELS_FR, QUALITY_META, parse_query
+from backend.ipad import IPADS, IPAD_DISPLAY_PARTS
 from backend.pricing import aggregate_tiers, calculate_customer_price
 from backend.search_engine import resolve_demo_mode, stream_search_events
 from backend.suppliers.auth import (
@@ -139,6 +140,9 @@ async def get_meta() -> dict[str, Any]:
     return {
         "part_labels": PART_LABELS_FR,
         "quality_meta": QUALITY_META,
+        "ipad_models": [{"brand": "Apple", "model": item.name,
+                         "aliases": [*item.codes.split(), item.search_name, str(item.year), item.chip]}
+                        for item in IPADS],
         "settings": db.get_settings(),
         "cache": db.get_cache_stats(),
     }
@@ -173,7 +177,7 @@ async def api_search_snapshot(
     tva_rate = float(settings.get("tva_rate", "20"))
     timeout_sec = float(settings.get("supplier_timeout_sec", "6"))
     rules = db.list_pricing_rules()
-    active_suppliers = [s for s in db.list_suppliers() if s["enabled"]]
+    active_suppliers = [s for s in db.list_suppliers() if s["enabled"] and not parsed.query_issue]
     use_demo = resolve_demo_mode(mode, active_suppliers, settings.get("demo_mode", "auto"))
 
     results = await asyncio.gather(
@@ -202,6 +206,7 @@ async def api_search_snapshot(
         "query": parsed.raw_query,
         "part_category": parsed.part_category,
         "device_model": parsed.device_model,
+        "query_issue": parsed.query_issue,
         "mode": "demo" if use_demo else "live",
         "suppliers": statuses,
         "tiers": tiers,
@@ -574,7 +579,7 @@ async def api_multi_part_stream(
     refresh: bool = Query(False),
     mode: str = Query("auto"),
 ) -> StreamingResponse:
-    """Stream 4-part repair overview (Écran, Batterie, Connecteur, Vitre arrière) with ALL quality tiers per part."""
+    """Stream a repair overview with quality tiers for each applicable part."""
     from backend.model_codes import resolve_model_code
 
     raw_model = model.strip()
@@ -594,13 +599,23 @@ async def api_multi_part_stream(
         ("connecteur", "Connecteur de charge", f"connecteur de charge {clean_model}"),
         ("vitre_arriere", "Vitre arrière", f"vitre arrière {clean_model}"),
     ]
+    ipad_query = parse_query(f"écran {raw_model}")
+    if ipad_query.query_issue:
+        parts_spec = []
+    elif ipad_query.ipad_model:
+        clean_model = ipad_query.device_model
+        display_parts = ("vitre_tactile", "dalle_ipad") if ipad_query.ipad_model.separate_display else ("bloc_ipad",)
+        parts_spec = [(part, IPAD_DISPLAY_PARTS[part], f"{IPAD_DISPLAY_PARTS[part]} {clean_model}") for part in display_parts]
+        parts_spec += [(part, label, f"{label} {clean_model}") for part, label in (
+            ("batterie", "Batterie"), ("connecteur", "Connecteur de charge"),
+        )]
 
     async def _gen():
         queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
         sem = asyncio.Semaphore(2)  # Max 2 parts querying suppliers concurrently to stay fast & polite
 
         yield (
-            f"event: multi_meta\ndata: {json.dumps({'model': clean_model, 'parts': [{'part_category': c, 'part_label': l, 'query': q} for c, l, q in parts_spec]}, ensure_ascii=False)}\n\n"
+            f"event: multi_meta\ndata: {json.dumps({'model': clean_model, 'query_issue': ipad_query.query_issue, 'parts': [{'part_category': c, 'part_label': l, 'query': q} for c, l, q in parts_spec]}, ensure_ascii=False)}\n\n"
         )
 
         async def _run_part(cat: str, label: str, query_str: str) -> None:
