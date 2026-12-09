@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import html
 import json
 import re
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -14,6 +16,7 @@ from urllib.parse import quote, quote_plus, unquote, urlencode
 import urllib3
 
 from backend import db
+from backend.suppliers import snapshots
 from backend.classifier import (
     ParsedQuery,
     classify_quality,
@@ -117,6 +120,7 @@ class SupplierFetchResult:
     latency_ms: int
     source: str  # "live", "catalog", "demo"
     offers: list[dict[str, Any]] = field(default_factory=list)
+    snapshot_at: float | None = None
 
 
 def _format_search_url(template: str, terms: str, model_only: str) -> str:
@@ -461,17 +465,41 @@ async def fetch_supplier_offers(
         login_url=supplier.get("login_url", "") if supplier.get("requires_auth") else "",
     ):
         try:
-            result = await _fetch_supplier_offers(supplier, parsed, timeout_sec=timeout_sec, demo_mode=demo_mode)
+            if (not demo_mode and parsed.has_device_model and supplier.get("requires_auth")
+                    and supplier.get("session_state") in {"disconnected", "expired"}
+                    and not supplier.get("catalog_count") and snapshots.has_snapshot(supplier["id"])):
+                result = SupplierFetchResult(supplier["id"], supplier["name"], "auth_required",
+                                             "Session déconnectée. Les prix et stocks proviennent du catalogue daté.",
+                                             0, "live")
+            else:
+                result = await _fetch_supplier_offers(supplier, parsed, timeout_sec=timeout_sec, demo_mode=demo_mode)
             if result.source != "live" or (result.status == "ok" and result.offers):
                 return result
-            if db.supplier_pause_until(supplier["id"]) <= time.time():
-                if result.status != "blocked":
-                    return result
+            if db.supplier_pause_until(supplier["id"]) > time.time():
+                raise SupplierPaused()
+            if result.status == "blocked":
                 db.pause_supplier(supplier["id"], retry_time(None, time.time()))
+                raise SupplierPaused()
         except SupplierPaused:
-            pass
-        return SupplierFetchResult(supplier["id"], supplier["name"], "blocked",
-                                   "Requêtes en pause à la demande du fournisseur.", 0, "live")
+            result = SupplierFetchResult(supplier["id"], supplier["name"], "blocked",
+                                         "Requêtes en pause à la demande du fournisseur.", 0, "live")
+
+    if demo_mode or result.status not in {"auth_required", "blocked"} or not parsed.has_device_model:
+        return result
+    try:
+        saved = await asyncio.to_thread(snapshots.search_snapshot, snapshots.ROOT, supplier["id"], parsed)
+    except (OSError, KeyError, TypeError, ValueError, csv.Error, sqlite3.Error):
+        result.message += " Le catalogue local est illisible."
+        return result
+    if saved is not None:
+        result.snapshot_at, rows = saved
+        result.source = "snapshot"
+        for row in rows:
+            tier, label = classify_quality(row["product_title"], parsed.part_category)
+            result.offers.append(dict(row, supplier_id=supplier["id"], supplier_name=supplier["name"],
+                                      quality_tier=tier, quality_label=label, raw_source="snapshot",
+                                      fetched_at=result.snapshot_at))
+    return result
 
 
 async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) -> SupplierFetchResult:

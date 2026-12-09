@@ -134,6 +134,7 @@ BRAND_ALIASES = {
     "oneplus": {"oneplus", "nord"},
     "motorola": {"motorola", "moto"},
     "realme": {"realme"},
+    "vivo": {"vivo"},
 }
 
 OPTIONAL_MODEL_BRANDS = {"apple", "samsung", "galaxy", "xiaomi", "google", "motorola"}
@@ -211,6 +212,10 @@ PART_PATTERNS: list[tuple[str, list[str]]] = [
 ACCESSORY_NOISE = {
     "ecran": [
         "screen protector",
+        "protective case",
+        "screen cover",
+        "lcd cable",
+        "screen cable",
         "tempered glass",
         "display adhesive",
         "screen adhesive",
@@ -354,6 +359,13 @@ ACCESSORY_NOISE = {
         "coque ",
     ],
     "autre": [
+        "screen protector",
+        "tempered glass",
+        "case for",
+        "protective case",
+        "usb cable",
+        "charging cable",
+        "cable usb",
         "verre trempe",
         "coque ",
         "etui ",
@@ -398,7 +410,17 @@ MARKETING_VARIANT_PHRASES = (
 
 
 _COMBINING_MARKS = re.compile(r"[\u0300-\u036f]")
-_COMPACT_FAMILY = re.compile(r"\b(iphone|ipad|pixel|redmi|poco|moto|honor|oppo)(?=\d)")
+_COMPACT_FAMILY = re.compile(
+    r"\b(iphone|ipad|pixel|redmi|poco|moto|honor|oppo|oneplus|realme|vivo|xiaomi|note|reno|magic|fold|flip|nord)(?=\d)"
+    r"|\b(galaxy)(?=[samfz]\d)"
+    r"|\b(iphone)(?=air\b)|\b(pixel)(?=fold\b)|\b(oneplus)(?=nord\b)"
+    r"|\b(poco|oppo|vivo|moto)(?=[axfgm]\d)|\b(samsung)(?=galaxy)"
+)
+_LETTER_SUFFIX = re.compile(r"\b(iphone|pixel|oneplus|redmi note|xiaomi|galaxy) ([a-z]?\d+) (a|e|r|s|t)\b")
+_QUERY_SPECS = re.compile(
+    r"\b(?:\d+\s*(?:gb|go|tb|to)|grade\s+[abcd](?:\s+plus)?|reconditionne[e]?|refurbished|occasion|neuf|neuve"
+    r"|midnight|graphite|purple|violet|rose|pink|gold|silver|green|blue)\b"
+)
 _COMPACT_VARIANT = re.compile(r"(\d)(pro(?:max)?|mini|plus|ultra)\b|\bpromax\b")
 _NON_MODEL_CHARS = re.compile(r"[^a-z0-9]+")
 
@@ -415,10 +437,13 @@ def normalize_text(text: str) -> str:
         lowered = _COMBINING_MARKS.sub("", unicodedata.normalize("NFKD", lowered))
     if "+" in lowered:
         lowered = re.sub(r"\b(f?hd|qhd|uhd)\+", r"\1", lowered)
-        lowered = re.sub(r"([a-z0-9])\+(?![a-z0-9])", r"\1 plus ", lowered)
-    lowered = _COMPACT_FAMILY.sub(r"\1 ", lowered)
+        lowered = re.sub(r"(\d|pro)\s*\+(?=$|[\W_]|[45]g\b)(?!\s*(?:outils|adh[eé]sif|vitre|joint|chassis)\b)",
+                         r"\1 plus ", lowered)
+    lowered = _COMPACT_FAMILY.sub(lambda m: m[0] + " ", lowered)
     lowered = _COMPACT_VARIANT.sub(_split_variant, lowered)
-    return _NON_MODEL_CHARS.sub(" ", lowered).strip()
+    words = _NON_MODEL_CHARS.sub(" ", lowered).strip()
+    words = re.sub(r"\blte\b", "4g", words)
+    return _LETTER_SUFFIX.sub(r"\1 \2\3", words)
 
 
 def _core_model_tokens(tokens: list[str]) -> list[str]:
@@ -512,6 +537,13 @@ def parse_query(raw_query: str) -> ParsedQuery:
         part_category = "ecran"
 
     # 2. Extract model tokens
+    if not tablet_query:
+        remaining = _QUERY_SPECS.sub(" ", remaining)
+        # 5G is descriptive on these ranges. Preserve it for families such
+        # as Galaxy A and Redmi Note that sell distinct 4G and 5G parts.
+        if re.search(r"\b(?:iphone (?:1[2-9](?:e)?|air)|pixel (?:[6-9]|10)(?:a)?|"
+                     r"galaxy (?:s2[1-9]|z (?:fold|flip) [3-9]))\b", remaining):
+            remaining = re.sub(r"\b5g\b", " ", remaining)
     tokens = [t for t in remaining.split() if t and t not in STOP_WORDS]
 
     # Remove redundant generic brand words from strict matching if model line is explicit

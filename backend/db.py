@@ -10,6 +10,7 @@ from email.utils import parsedate_to_datetime
 from http.cookies import CookieError, SimpleCookie
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -1892,10 +1893,17 @@ def replace_catalog_items(
 def search_catalog_items(
     supplier_id: str,
     tokens: list[str],
-    limit: int = 40,
+    limit: int | None = None,
     db_path: Path | None = None,
     *,
     parsed: ParsedQuery | None = None,
+) -> list[dict[str, Any]]:
+    with get_conn(db_path) as conn:
+        return matching_catalog_rows(conn, supplier_id, tokens, limit, parsed)
+
+
+def matching_catalog_rows(
+    conn: sqlite3.Connection, supplier_id: str, tokens: list[str], limit: int | None, parsed: ParsedQuery | None,
 ) -> list[dict[str, Any]]:
     if not tokens or limit == 0:
         return []
@@ -1907,7 +1915,9 @@ def search_catalog_items(
         elif parsed.model_phrase.startswith("iphone se"):
             tokens = ["iphone", "se"]
         else:
-            tokens = [t for t in tokens if t not in {"plus", "xiaomi"}]
+            # The exact matcher accepts "12 R", "Note12" and "Galaxy-S24+".
+            # Only numeric stems survive every supported supplier spelling.
+            tokens = re.findall(r"\d+", parsed.model_phrase)
     clauses = ["supplier_id = ?"]
     params: list[Any] = [supplier_id]
     if parsed:
@@ -1920,21 +1930,20 @@ def search_catalog_items(
     for token in tokens:
         clauses.append("product_title LIKE ?")
         params.append(f"%{token}%")
-    with get_conn(db_path) as conn:
-        rows = conn.execute(
-            f"SELECT * FROM catalog_items WHERE {' AND '.join(clauses)} ORDER BY price_ht, id",
-            params,
-        )
-        out = []
-        for row in rows:
-            if parsed and not (
-                is_plausible_part_price(row["price_ht"], parsed.part_category)
-                and title_matches_query(row["product_title"], parsed)
-            ):
-                continue
-            item = dict(row)
-            item["in_stock"] = bool(item["in_stock"])
-            out.append(item)
-            if len(out) == limit:
-                break
-        return out
+    rows = conn.execute(
+        f"SELECT * FROM catalog_items WHERE {' AND '.join(clauses)} ORDER BY price_ht, id",
+        params,
+    )
+    out = []
+    for row in rows:
+        if parsed and not (
+            is_plausible_part_price(row["price_ht"], parsed.part_category)
+            and title_matches_query(row["product_title"], parsed)
+        ):
+            continue
+        item = dict(row)
+        item["in_stock"] = bool(item["in_stock"])
+        out.append(item)
+        if len(out) == limit:
+            break
+    return out

@@ -445,6 +445,10 @@ function startSearch(query, { forceRefresh = false } = {}) {
       } else {
         stateEl.textContent = "Erreur";
       }
+      if (data.source === "snapshot") {
+        const date = new Date(data.snapshot_at * 1000).toLocaleDateString("fr-FR");
+        stateEl.textContent = `${data.offers_added} offre${data.offers_added > 1 ? "s" : ""} · CSV du ${date} · ${stateEl.textContent}`;
+      }
       pill.title = data.message || "";
     }
 
@@ -775,7 +779,7 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
                   <span class="stock-dot ${o.in_stock ? "in" : "out"}"></span>
                   <span>${esc(o.supplier_name)}</span>
                 </span>
-                <span class="stock-pill ${o.in_stock ? "in" : "out"}">${o.in_stock ? "En stock" : "Rupture"}</span>
+                <span class="stock-pill ${o.in_stock ? "in" : "out"}">${o.in_stock ? "En stock" : "Rupture"}${o.raw_source === "snapshot" ? " au " + new Date(o.fetched_at * 1000).toLocaleDateString("fr-FR") : ""}</span>
               </div>
             </td>
             <td class="col-brand">

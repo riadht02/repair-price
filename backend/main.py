@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import csv
-import io
 import json
 import logging
 import os
@@ -31,7 +30,7 @@ from backend.suppliers.auth import (
     verify_supplier_session,
 )
 from backend.suppliers.connector import fetch_supplier_offers
-from backend.suppliers.parsers import parse_euro_price
+from backend.catalog_csv import catalog_item, catalog_records
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
@@ -334,43 +333,10 @@ async def api_import_catalog_csv(
     if not text:
         raise HTTPException(status_code=400, detail="Contenu CSV vide.")
 
-    sample = text[:2048]
-    delimiter = ";" if sample.count(";") > sample.count(",") else ","
-    if sample.count("\t") > max(sample.count(";"), sample.count(",")):
-        delimiter = "\t"
-
-    reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
-    if not reader.fieldnames:
-        raise HTTPException(status_code=400, detail="En-têtes CSV introuvables.")
-
-    def _pick(row: dict[str, Any], candidates: tuple[str, ...]) -> str:
-        lowered = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
-        for cand in candidates:
-            for k, v in lowered.items():
-                if cand in k and v:
-                    return v
-        return ""
-
-    items: list[dict[str, Any]] = []
-    for row in reader:
-        title = _pick(row, ("titre", "title", "designation", "désignation", "produit", "nom", "name", "libelle", "libellé"))
-        price_str = _pick(row, ("prix_ht", "prix ht", "price_ht", "prix", "price", "tarif", "ht"))
-        price_val = parse_euro_price(price_str)
-        if not title or price_val is None:
-            continue
-        sku = _pick(row, ("sku", "ref", "réf", "reference", "référence", "code"))
-        url = _pick(row, ("url", "lien", "link"))
-        stock_raw = _pick(row, ("stock", "dispo", "disponible", "in_stock")).lower()
-        in_stock = stock_raw not in ("0", "non", "false", "rupture", "epuise", "épuisé", "no")
-        items.append(
-            {
-                "product_title": title,
-                "price_ht": price_val,
-                "sku": sku,
-                "product_url": url,
-                "in_stock": in_stock,
-            }
-        )
+    try:
+        items = [item for record in catalog_records(text) if (item := catalog_item(record))]
+    except (ValueError, csv.Error) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if not items:
         raise HTTPException(

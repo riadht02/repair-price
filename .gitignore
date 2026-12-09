@@ -7,3 +7,10 @@ data/
 *.db-wal
 *.db-shm
 .DS_Store
+test_snapshots/sources*.json
+test_snapshots/*.pending
+test_snapshots/*.capture.sqlite*
+test_snapshots/*.capture-lock.sqlite*
+test_snapshots/*.tmp
+test_snapshots/reports/
+test_snapshots/.index/

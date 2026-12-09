@@ -215,7 +215,7 @@ def parse_deshgsm_html(body: str, base_url: str) -> tuple[list[RawProduct], bool
         body,
         flags=re.IGNORECASE,
     )
-    for raw_block in blocks[1:80]:
+    for raw_block in blocks[1:]:
         block = _trim_card_block(raw_block, "article")
         # DeshGSM places href BEFORE class on <a href="/products/..." class="premium-product-card__link">
         link_m = re.search(
@@ -823,7 +823,7 @@ def _parse_lcd_phone_cards(results: str, base_url: str) -> list[RawProduct]:
         r'(?=<div\b[^>]*class="[^"<>]*\bjs-product-miniature\b[^"<>]*")',
         results, flags=re.IGNORECASE,
     )
-    for raw_card in cards[1:50]:
+    for raw_card in cards[1:]:
         card = _trim_card_block(raw_card, "article")
         link = re.search(
             r'<h5\b[^>]*class="[^"<>]*\bproduct-name\b[^"<>]*"[^>]*>\s*<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
@@ -881,7 +881,7 @@ def parse_prestashop_html(body: str, base_url: str) -> tuple[list[RawProduct], b
             flags=re.IGNORECASE,
         )
 
-    for raw_block in blocks[1:50]:
+    for raw_block in blocks[1:]:
         block = _trim_card_block(raw_block, "article" if "<article" in raw_block[:30].lower() else "")
         link_m = re.search(
             r'<h[2345][^>]*class="[^"]*product-title[^"]*"[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
@@ -982,7 +982,7 @@ def parse_axesspop_html(body: str, base_url: str) -> tuple[list[RawProduct], boo
         body,
         flags=re.IGNORECASE,
     )
-    for raw_block in blocks[1:75]:
+    for raw_block in blocks[1:]:
         block = _trim_card_block(raw_block, "li")
         link_m = re.search(
             r'<a[^>]*class="[^"]*ax-prod__name[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',

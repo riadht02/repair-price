@@ -11,6 +11,7 @@ from typing import Any, AsyncIterator
 from backend import db
 from backend.classifier import is_plausible_part_price, parse_query, title_matches_query
 from backend.pricing import aggregate_tiers
+from backend.suppliers.snapshots import has_snapshot
 from backend.suppliers.connector import SupplierFetchResult, fetch_supplier_offers
 
 logger = logging.getLogger("station_m.search")
@@ -30,7 +31,8 @@ def resolve_demo_mode(requested_mode: str, suppliers: list[dict[str, Any]], sett
     # "auto": use live if at least one enabled supplier has a saved B2B session or CSV catalog;
     # otherwise fall back to Demo Mode so first-run testing works immediately.
     has_any_live_source = any(
-        s["enabled"] and (s["has_session"] or s["catalog_count"] > 0 or not s["requires_auth"])
+        s["enabled"] and (s["has_session"] or s["catalog_count"] > 0 or not s["requires_auth"]
+                          or (s.get("id") and has_snapshot(s["id"])))
         for s in suppliers
     )
     return not has_any_live_source
@@ -197,7 +199,7 @@ async def stream_search_events(
             elapsed_ms = int((time.perf_counter() - t_start) * 1000)
 
             # Never let Demo Mode or empty model searches corrupt real B2B session health!
-            if not use_demo and res.source == "live":
+            if not use_demo and res.source in {"live", "snapshot"}:
                 supplier = suppliers_by_id[res.supplier_id]
                 if res.status == "ok" and res.offers and res.supplier_id != "deshgsm":
                     db.update_supplier_runtime(
@@ -224,7 +226,11 @@ async def stream_search_events(
                         message=res.message or "Requêtes en pause à la demande du fournisseur.",
                     )
 
-            if res.status == "ok" and res.offers:
+            if res.source == "snapshot":
+                offers_by_supplier[res.supplier_id] = res.offers
+                if res.offers and first_result_ms is None:
+                    first_result_ms = elapsed_ms
+            elif res.status == "ok" and res.offers:
                 if first_result_ms is None:
                     first_result_ms = elapsed_ms
                 offers_by_supplier[res.supplier_id] = res.offers
@@ -254,6 +260,7 @@ async def stream_search_events(
                     "message": res.message,
                     "latency_ms": res.latency_ms,
                     "source": res.source,
+                    "snapshot_at": res.snapshot_at,
                     "offers_added": len(res.offers),
                     "completed_suppliers": completed_count,
                     "total_suppliers": total_suppliers,
@@ -267,7 +274,7 @@ async def stream_search_events(
         merged_final = [o for group in offers_by_supplier.values() for o in group]
 
         # Persist real (non-demo) daily median snapshots into indexed price_history
-        if not use_demo and latest_tiers:
+        if not use_demo and latest_tiers and all(o.get("raw_source") != "snapshot" for o in merged_final):
             try:
                 db.record_price_history(
                     query_key=parsed.query_key,
