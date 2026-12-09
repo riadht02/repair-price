@@ -136,6 +136,8 @@ def detect_bot_challenge(body: str, status_code: int) -> bool:
     low = body.lower()
     if status_code in (403, 429, 503) and any(m in low for m in BOT_CHALLENGE_MARKERS):
         return True
+    if "anubis_challenge" in low and "techaro" in low:
+        return True
     return "just a moment..." in low and "cloudflare" in low
 
 

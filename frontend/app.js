@@ -276,6 +276,35 @@ function closeMultiPartStream() {
   }
 }
 
+const IPAD_DISPLAY_PARTS = {
+  vitre_tactile: "Vitre tactile",
+  dalle_ipad: "Dalle LCD",
+  bloc_ipad: "Bloc écran complet",
+};
+
+function renderIpadDisplayOptions(data) {
+  const panel = $("#ipadDisplayOptions");
+  panel.hidden = !data?.ipad_screen;
+  if (panel.hidden) return;
+
+  const separate = data.ipad_screen.separate;
+  const choices = separate ? ["vitre_tactile", "dalle_ipad"] : ["bloc_ipad"];
+  const guidance = separate
+    ? "Image intacte et vitre fissurée ou tactile défaillant : vitre tactile. Image dégradée : vérifier la dalle LCD."
+    : "Écran laminé : la dalle et le tactile se remplacent ensemble en intervention standard.";
+  panel.innerHTML = choices.map((part) => `
+    <button type="button" class="btn btn-sm ${data.part_category === part ? "btn-primary" : ""}"
+      aria-pressed="${data.part_category === part}" data-ipad-part="${part}">${IPAD_DISPLAY_PARTS[part]}</button>
+  `).join("") + `<p>${esc(guidance)}${/\bA\d{4}\b/i.test(data.device_model) ? "" : " Précisez le numéro Axxxx pour les variantes Wi-Fi et Cellular."}</p>`;
+  panel.querySelectorAll("[data-ipad-part]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.ipadPart !== data.part_category || data.query_issue) {
+        startSearch(`${IPAD_DISPLAY_PARTS[btn.dataset.ipadPart]} ${data.device_model}`);
+      }
+    });
+  });
+}
+
 function startSearch(query, { forceRefresh = false } = {}) {
   const trimmed = (query || "").trim();
   if (trimmed.length < 2) {
@@ -285,6 +314,7 @@ function startSearch(query, { forceRefresh = false } = {}) {
 
   closeActiveStream();
   closeMultiPartStream();
+  renderIpadDisplayOptions(null);
   const mpSec = $("#multiPartSection");
   if (mpSec) mpSec.style.display = "none";
   state.currentQuery = trimmed;
@@ -352,15 +382,16 @@ function startSearch(query, { forceRefresh = false } = {}) {
     state.currentDeviceModel = data.device_model;
     state.currentQueryKey = data.query_key || "";
     state.currentMode = data.mode;
+    renderIpadDisplayOptions(data);
 
     $("#streamQueryTitle").textContent = `${data.part_label} — ${data.device_model.toUpperCase()}`;
     $("#demoNoticeBanner").style.display = data.mode === "demo" ? "flex" : "none";
 
     // Lancer en parallèle (non bloquant) la photo HD Face Avant/Arrière et l'historique indexé
-    if (data.device_model) {
+    if (data.device_model && !data.query_issue) {
       loadDeviceVisual(data.device_model, false);
     }
-    if (data.query_key) {
+    if (data.query_key && !data.query_issue) {
       loadPriceHistory(data.query_key);
     }
 
@@ -434,6 +465,12 @@ function startSearch(query, { forceRefresh = false } = {}) {
     const data = JSON.parse(ev.data);
     closeActiveStream();
     $("#streamProgressFill").style.width = "100%";
+    if (data.query_issue) {
+      $("#streamStatusPill").className = "pill pill-amber";
+      $("#streamStatusPill").textContent = "Recherche à préciser";
+      $("#resultsContainer").innerHTML = `<div class="empty-state"><h2>${esc(data.query_issue)}</h2></div>`;
+      return;
+    }
     loadSuppliers();
     loadQuickAccess();
     if (state.activeTab === "history") loadHistoryAndCache();
@@ -2872,6 +2909,7 @@ async function runSimulator() {
 /* ── History & Cache ────────────────────────────────────────────────────────── */
 
 const HISTORY_PART_LABELS = {
+  ...IPAD_DISPLAY_PARTS,
   ecran: "Écran",
   batterie: "Batterie",
   connecteur: "Connecteur de charge",
@@ -2956,6 +2994,9 @@ async function loadHistoryAndCache() {
   }
 
   const HISTORY_CAT_TO_PART = {
+    vitre_tactile: "écran",
+    dalle_ipad: "écran",
+    bloc_ipad: "écran",
     ecran: "écran",
     vitre_arriere: "vitre arrière",
     batterie: "batterie",
@@ -3061,7 +3102,7 @@ function buildSegmentedQuery() {
   if (!modelTxt) return "";
   // If user typed full phrase including a part word anyway, don't duplicate it
   const lowModel = normMatch(modelTxt);
-  const alreadyHasPart = /^(ecran|batterie|vitre arriere|module camera|connecteur|camera)\b/.test(lowModel);
+  const alreadyHasPart = /^(ecran|batterie|vitre arriere|vitre tactile|dalle|bloc ecran|tactile|digitizer|module camera|connecteur|camera)\b/.test(lowModel);
   if (alreadyHasPart) return modelTxt;
 
   const brandNeeded =
@@ -3092,8 +3133,20 @@ function submitSegmentedSearch() {
   startSearch(q);
 }
 
+let ipadCatalog = [];
+
+async function loadIpadCatalog() {
+  try {
+    const meta = await api("/api/meta");
+    ipadCatalog = meta.ipad_models || [];
+  } catch {
+    // Keep the built-in model catalog available offline.
+  }
+}
+
 function filterCatalogModels(rawInput) {
-  const catalog = window.STATION_M_MODELS || [];
+  const builtIn = window.STATION_M_MODELS || [];
+  const catalog = ipadCatalog.length ? [...builtIn.filter((item) => !/^ipad\b/i.test(item.model)), ...ipadCatalog] : builtIn;
   const normQ = normMatch(rawInput);
   const tokens = normQ ? normQ.split(" ").filter(Boolean) : [];
 
@@ -3216,7 +3269,9 @@ function pickAutocompleteItem(idx) {
   const item = segState.acItems[idx];
   if (!item) return;
   setSelectedBrand(item.brand);
-  $("#searchInput").value = item.model;
+  const entered = $("#searchInput").value.trim();
+  const ipadCode = /^ipad\b/i.test(item.model) && /^a\d{4}$/i.test(entered) ? entered.toUpperCase() : "";
+  $("#searchInput").value = ipadCode ? `${item.model} ${ipadCode}` : item.model;
   updateClearButton();
   closeAutocomplete();
   submitSegmentedSearch();
@@ -4242,7 +4297,7 @@ function renderMultiPartGrid() {
   const grid = $("#multiPartGrid");
   if (!grid) return;
 
-  const order = ["ecran", "batterie", "connecteur", "vitre_arriere"];
+  const order = Object.keys(state.multiPartData);
   const labels = {
     ecran: "Écran",
     batterie: "Batterie",
@@ -4360,6 +4415,7 @@ function startMultiPartQuote(modelName, brandHint = "", forceRefresh = false) {
   switchTab("search");
   closeActiveStream();
   closeMultiPartStream();
+  renderIpadDisplayOptions(null);
   setHasSearchResults(true);
   setFiltersOpen(false);
   setSessionsDrawerOpen(false);
@@ -4384,7 +4440,7 @@ function startMultiPartQuote(modelName, brandHint = "", forceRefresh = false) {
     }, 60);
   }
   $("#multiPartTitle").textContent = clean.toUpperCase();
-  $("#multiPartStatusPill").textContent = "Interrogation 4 pièces en cours…";
+  $("#multiPartStatusPill").textContent = "Recherche des pièces en cours…";
   $("#multiPartStatusPill").className = "pill pill-accent";
   renderMultiPartGrid();
 
@@ -4407,19 +4463,22 @@ function startMultiPartQuote(modelName, brandHint = "", forceRefresh = false) {
       };
     });
     renderMultiPartGrid();
+    if (data.query_issue) $("#multiPartGrid").textContent = data.query_issue;
   });
 
   es.addEventListener("part_update", (ev) => {
     const data = JSON.parse(ev.data);
     state.multiPartData[data.part_category] = data;
-    const doneCnt = Object.values(state.multiPartData).filter((x) => x.done).length;
-    $("#multiPartStatusPill").textContent = `${doneCnt}/4 pièces analysées`;
+    const parts = Object.values(state.multiPartData);
+    const doneCnt = parts.filter((part) => part.done).length;
+    $("#multiPartStatusPill").textContent = `${doneCnt}/${parts.length} pièces analysées`;
     renderMultiPartGrid();
   });
 
   es.addEventListener("multi_done", () => {
-    $("#multiPartStatusPill").textContent = "4/4 pièces prêtes";
-    $("#multiPartStatusPill").className = "pill pill-green";
+    const parts = Object.keys(state.multiPartData).length;
+    $("#multiPartStatusPill").textContent = parts ? `${parts}/${parts} pièces prêtes` : "Recherche à préciser";
+    $("#multiPartStatusPill").className = parts ? "pill pill-green" : "pill pill-amber";
     closeMultiPartStream();
     loadSuppliers();
     loadQuickAccess();
@@ -4474,7 +4533,11 @@ async function loadQuickAccess() {
         if (btn.dataset.model) {
           $("#searchInput").value = btn.dataset.model;
           updateClearButton();
-          submitSegmentedSearch();
+          if (Object.values(IPAD_DISPLAY_PARTS).some((label) => normMatch(label) === normMatch(partVal))) {
+            startSearch(btn.dataset.query);
+          } else {
+            submitSegmentedSearch();
+          }
         } else if (btn.dataset.query) {
           startSearch(btn.dataset.query);
         }
@@ -4488,7 +4551,7 @@ async function loadQuickAccess() {
 (async function init() {
   loadCartFromStorage();
   wireEvents();
-  await Promise.all([loadSettings(), loadSuppliers(), loadQuickAccess()]);
+  await Promise.all([loadSettings(), loadSuppliers(), loadQuickAccess(), loadIpadCatalog()]);
   renderRepairCart();
   connectUsbStream();
   document.addEventListener("visibilitychange", () => {

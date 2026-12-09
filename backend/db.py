@@ -1367,6 +1367,9 @@ DEFAULT_QUICK_ACCESS: list[dict[str, Any]] = [
 
 _PART_CAT_META: dict[str, tuple[str, str]] = {
     "ecran": ("écran", "Écran"),
+    "vitre_tactile": ("vitre tactile", "Vitre tactile"),
+    "dalle_ipad": ("dalle LCD", "Dalle LCD"),
+    "bloc_ipad": ("bloc écran complet", "Bloc écran complet"),
     "vitre_arriere": ("vitre arrière", "Vitre arrière"),
     "batterie": ("batterie", "Batterie"),
     "camera": ("module caméras", "Module caméras"),
@@ -1899,7 +1902,9 @@ def search_catalog_items(
     # Raw SQL terms are only a shortlist. A literal "plus" would miss "S24+",
     # and the frontend's "iPhone SE 2020 (SE2)" can appear as just "iPhone SE2".
     if parsed:
-        if parsed.model_phrase.startswith("iphone se"):
+        if parsed.ipad_model:
+            tokens = []
+        elif parsed.model_phrase.startswith("iphone se"):
             tokens = ["iphone", "se"]
         else:
             tokens = [t for t in tokens if t not in {"plus", "xiaomi"}]
@@ -1908,6 +1913,10 @@ def search_catalog_items(
     if parsed:
         clauses.append("price_ht >= ?")
         params.append(MIN_PART_PRICE_HT[parsed.part_category])
+        if parsed.ipad_model:
+            ipad_terms = ["ipad", *parsed.ipad_model.codes.split()]
+            clauses.append("(" + " OR ".join("product_title LIKE ?" for _ in ipad_terms) + ")")
+            params.extend(f"%{term}%" for term in ipad_terms)
     for token in tokens:
         clauses.append("product_title LIKE ?")
         params.append(f"%{token}%")

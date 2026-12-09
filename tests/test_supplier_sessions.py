@@ -199,7 +199,8 @@ class SupplierSessionTests(unittest.TestCase):
         for header in ("garbage", "-1", "5", None):
             self.assertEqual(retry_time(header, now), now + 900)
         cases = [(403, {}, b""), (503, {"Retry-After": "3600"}, b""),
-                 (200, {}, b"<html>Just a moment... Cloudflare</html>")]
+                 (200, {}, b"<html>Just a moment... Cloudflare</html>"),
+                 (200, {}, b'<html><script id="anubis_challenge"></script>Anubis by Techaro</html>')]
         for status, headers, body in cases:
             with self.subTest(status=status), supplier_scope("utopya", self.shop["base_url"], 2, 0):
                 with db.get_conn() as conn:

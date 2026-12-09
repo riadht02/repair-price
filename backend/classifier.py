@@ -8,6 +8,8 @@ import unicodedata
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 
+from backend.ipad import IPAD_DISPLAY_PARTS, IpadModel, identify_ipad, ipad_codes, ipad_title_matches
+
 
 PART_LABELS_FR: dict[str, str] = {
     "ecran": "Écran",
@@ -16,6 +18,7 @@ PART_LABELS_FR: dict[str, str] = {
     "vitre_arriere": "Vitre arrière / Châssis",
     "camera": "Caméra",
     "autre": "Pièce détachée",
+    **IPAD_DISPLAY_PARTS,
 }
 
 QUALITY_META: dict[str, dict[str, dict[str, str | int]]] = {
@@ -89,6 +92,16 @@ QUALITY_META: dict[str, dict[str, dict[str, str | int]]] = {
         },
     },
 }
+
+for _part, _label in IPAD_DISPLAY_PARTS.items():
+    QUALITY_META[_part] = {
+        "compatible": {"label": f"{_label} compatible", "short": "Compatible", "badge": "Standard",
+                       "description": "Pièce de remplacement compatible iPad.", "rank": 1},
+        "original_recond": {"label": f"{_label} — origine reconditionnée ou démontée", "short": "Origine reconditionnée",
+                            "badge": "Origine", "description": "Pièce d’origine restaurée ou démontée.", "rank": 2},
+        "original": {"label": f"{_label} d’origine", "short": "Origine", "badge": "Officiel",
+                     "description": "Pièce d’origine ou Service Pack.", "rank": 3},
+    }
 
 # Variant tokens that must NEVER be mixed between distinct phone models
 VARIANT_MODIFIERS = {
@@ -189,7 +202,10 @@ PART_PATTERNS: list[tuple[str, list[str]]] = [
     ("connecteur", ["connecteur de charge", "connecteur charge", "port de charge", "port charge", "dock charge", "nappe de charge", "charging port", "charge port", "connecteur"]),
     ("batterie", ["batterie", "battery", "accu"]),
     ("camera", ["module cameras", "module camera", "camera arriere", "camera avant", "lentille camera", "vitre camera", "cameras", "camera", "appareil photo"]),
-    ("ecran", ["ecran complet", "bloc ecran", "afficheur", "vitre tactile", "ecran", "screen", "display", "lcd", "oled"]),
+    ("bloc_ipad", ["bloc ecran complet", "bloc ecran", "ecran complet", "display assembly", "lcd et tactile", "lcd vitre tactile"]),
+    ("vitre_tactile", ["vitre tactile", "couche tactile", "digitizer", "numeriseur", "tactile"]),
+    ("dalle_ipad", ["dalle lcd", "afficheur lcd", "dalle", "afficheur"]),
+    ("ecran", ["ecran", "screen", "display", "lcd", "oled"]),
 ]
 
 ACCESSORY_NOISE = {
@@ -348,6 +364,9 @@ ACCESSORY_NOISE = {
 # Realistic wholesale HT floor price per part category (filters out 1-5 EUR gaskets, adhesives, glass-only, screws)
 MIN_PART_PRICE_HT: dict[str, float] = {
     "ecran": 6.50,
+    "vitre_tactile": 3.00,
+    "dalle_ipad": 6.50,
+    "bloc_ipad": 6.50,
     "batterie": 3.50,
     "vitre_arriere": 3.00,
     "camera": 3.50,
@@ -425,10 +444,17 @@ class ParsedQuery:
     required_variants: set[str]
     forbidden_variants: set[str]
     search_terms: str
+    ipad_model: IpadModel | None = None
+    ipad_code: str = ""
+    query_issue: str = ""
+
+    @property
+    def supplier_model(self) -> str:
+        return self.ipad_model.search_name if self.ipad_model else self.device_model
 
     @cached_property
     def has_device_model(self) -> bool:
-        return any(token not in _BRAND_WORDS for token in self.model_tokens)
+        return not self.query_issue and any(token not in _BRAND_WORDS for token in self.model_tokens)
 
 
 def parse_query(raw_query: str) -> ParsedQuery:
@@ -463,6 +489,28 @@ def parse_query(raw_query: str) -> ParsedQuery:
     }:
         remaining = normalize_text(resolved_hw.full_name)
 
+    ipad_code_matches = ipad_codes(raw_query)
+    tablet_query = bool(ipad_code_matches or re.search(r"\bipad\b", remaining))
+    ipad = None
+    ipad_code = ""
+    query_issue = ""
+    if tablet_query:
+        ipad = identify_ipad(raw_query)
+        if not ipad and resolved_hw and not ipad_code_matches:
+            ipad = identify_ipad(resolved_hw.full_name)
+        if not ipad:
+            query_issue = "Précisez le modèle d’iPad, sa génération ou son numéro Axxxx."
+        elif part_category == "ecran":
+            part_category = "dalle_ipad" if ipad.separate_display else "bloc_ipad"
+        elif not ipad.separate_display and part_category in {"vitre_tactile", "dalle_ipad"}:
+            query_issue = "Écran laminé sur cet iPad. Sélectionnez Bloc écran complet pour le remplacement standard."
+        if ipad:
+            remaining = normalize_text(ipad.name)
+            if len(set(ipad_code_matches)) == 1:
+                ipad_code = ipad_code_matches[0]
+    elif part_category in IPAD_DISPLAY_PARTS:
+        part_category = "ecran"
+
     # 2. Extract model tokens
     tokens = [t for t in remaining.split() if t and t not in STOP_WORDS]
 
@@ -477,18 +525,23 @@ def parse_query(raw_query: str) -> ParsedQuery:
         forbidden_variants.add("max")
 
     device_model = " ".join(tokens).strip() or norm
+    if ipad:
+        device_model = f"{ipad.name} {ipad_code}".rstrip()
     model_phrase = phrase or device_model
     query_key = f"{part_category}:{normalize_text(device_model)}"
 
     part_search_word = {
         "ecran": "ecran",
+        "vitre_tactile": "tactile",
+        "dalle_ipad": "lcd",
+        "bloc_ipad": "ecran",
         "batterie": "batterie",
         "connecteur": "connecteur charge",
         "vitre_arriere": "vitre arriere",
         "camera": "camera",
         "autre": "",
     }[part_category]
-    search_terms = f"{part_search_word} {device_model}".strip()
+    search_terms = f"{part_search_word} {ipad.search_name if ipad else device_model}".strip()
 
     return ParsedQuery(
         raw_query=raw_query.strip(),
@@ -502,6 +555,9 @@ def parse_query(raw_query: str) -> ParsedQuery:
         required_variants=present_variants,
         forbidden_variants=forbidden_variants,
         search_terms=search_terms,
+        ipad_model=ipad,
+        ipad_code=ipad_code,
+        query_issue=query_issue,
     )
 
 
@@ -552,6 +608,27 @@ _CONSUMABLE_START = re.compile(
 )
 
 
+def _ipad_display_part(title: str, model: IpadModel) -> str:
+    if re.search(r"^(?:nappe|flex|connecteur|vitre de protection|adhesif|autocollant)\b", title):
+        return ""
+    without_panel = re.search(r"\b(?:sans (?:lcd|dalle|afficheur)|lcd non inclus|lcd not included)\b", title)
+    without_touch = re.search(r"\b(?:sans (?:vitre|tactile|digitizer)|vitre tactile non incluse|"
+                              r"(?:lcd|oled|afficheur|dalle) seule?|lcd only)\b", title)
+    if without_panel:
+        return "vitre_tactile" if re.search(r"\b(?:tactile|digitizer|numeriseur)\b", title) else ""
+    if without_touch:
+        return "dalle_ipad" if re.search(r"\b(?:lcd|oled|ecran|afficheur|dalle)\b", title) else ""
+    if re.search(r"\b(?:bloc ecran|ecran complet|display assembly|screen assembly|lamine)\b", title):
+        return "bloc_ipad"
+    if re.search(r"\b(?:vitre tactile|tactile|digitizer|numeriseur)\b", title):
+        return "bloc_ipad" if re.search(r"\b(?:lcd|oled|afficheur|dalle)\b", title) else "vitre_tactile"
+    if re.search(r"\b(?:lcd|dalle|afficheur)\b", title) and model.separate_display:
+        return "dalle_ipad"
+    if not model.separate_display and re.search(r"\b(?:ecran|screen|display)\b", title):
+        return "bloc_ipad"
+    return ""
+
+
 def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
     """Verify the part category and match an exact model, including explicit compatibility lists."""
     norm_title = normalize_text(title)
@@ -564,20 +641,30 @@ def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
     part_title = norm_title
     if parsed.part_category == "vitre_arriere":
         part_title = part_title.replace("cache batterie", "cache arriere")
-    elif parsed.part_category == "ecran":
+    elif parsed.part_category == "ecran" or parsed.part_category in IPAD_DISPLAY_PARTS:
         part_title = part_title.replace("sans batterie", "").replace("without battery", "")
-    for noise in ACCESSORY_NOISE.get(parsed.part_category, []):
+    noise_category = "ecran" if parsed.part_category in IPAD_DISPLAY_PARTS else parsed.part_category
+    bundled_ipad_seal = parsed.part_category in IPAD_DISPLAY_PARTS and re.search(
+        r"\+\s*(?:adh[eé]sif|autocollant|sticker|joint)\b", title, re.IGNORECASE,
+    )
+    for noise in ACCESSORY_NOISE.get(noise_category, []):
+        if parsed.part_category == "vitre_tactile" and noise == "vitre tactile seule":
+            continue
         if noise in part_title:
+            seal = noise in ("adhesif", "adhesive", "sticker", "joint noir", "joint ")
             if (
-                noise in ("adhesif", "adhesive", "sticker", "joint noir", "joint ")
+                (seal or noise == "autocollant" and bundled_ipad_seal)
                 and not _CONSUMABLE_START.match(norm_title)
-                and _BUNDLED_SEAL.search(norm_title)
+                and (_BUNDLED_SEAL.search(norm_title) or bundled_ipad_seal)
             ):
                 continue
             return False
 
     # 2. Check part category keyword presence
-    if parsed.part_category == "ecran":
+    if parsed.part_category in IPAD_DISPLAY_PARTS:
+        if not parsed.ipad_model or _ipad_display_part(part_title, parsed.ipad_model) != parsed.part_category:
+            return False
+    elif parsed.part_category == "ecran":
         if not any(
             k in norm_title
             for k in ("ecran", "afficheur", "vitre tactile", "lcd", "oled", "incell", "amoled", "screen", "display", "bloc avant")
@@ -618,6 +705,8 @@ def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
     if _EXCLUSION.search(title):
         for clause in _EXCLUSION.finditer(title):
             excluded = normalize_text(clause[1])
+            if parsed.ipad_model and ipad_title_matches(clause[1], parsed.ipad_model, parsed.ipad_code):
+                return False
             # A bare modifier in "sauf Pro" qualifies this model family.
             if requested.endswith(" " + excluded) or _shared_model_list_matches(clause[1], requested):
                 return False
@@ -635,6 +724,9 @@ def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
     if requested.startswith("xiaomi ") and "mi " in cleaned:
         cleaned = re.sub(r"\bmi (?=\d)", "xiaomi ", cleaned)
 
+    if parsed.ipad_model:
+        return ipad_title_matches(title, parsed.ipad_model, parsed.ipad_code)
+
     if f" {requested} " in f" {cleaned} " and parsed.forbidden_variants.isdisjoint(cleaned.split()):
         # Some Galaxy and Oppo names overlap (e.g. A15). Bare Samsung codes
         # are common, but an explicitly named different family owns its model.
@@ -649,6 +741,17 @@ def classify_quality(title: str, part_category: str) -> tuple[str, str]:
     """Classify a supplier product title into a normalized (quality_tier, quality_label)."""
     t = normalize_text(title)
     meta_group = QUALITY_META.get(part_category, QUALITY_META["default"])
+
+    if part_category in IPAD_DISPLAY_PARTS:
+        if re.search(r"\b(?:relife|new life|reconditionne|pulled|demonte|refurb)\b", t):
+            tier = "original_recond"
+        elif re.search(r"\b(?:origine|original|service pack|officiel)\b", t) and not re.search(
+            r"\b(?:compatible|format original|bolt)\b", t
+        ):
+            tier = "original"
+        else:
+            tier = "compatible"
+        return tier, str(meta_group[tier]["label"])
 
     if part_category == "ecran":
         # 1. Original reconditioned / ReLife / Pulled / Refurb / PIEC (check BEFORE Service Pack!)
