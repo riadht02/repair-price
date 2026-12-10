@@ -646,11 +646,11 @@
 
       <p id="sessionFeedback" role="status" aria-live="polite"></p>
       <div id="modalPaneLogin" style="display:flex; flex-direction:column; gap:14px;">
-        <p id="sessionLoginInstructions">Connectez-vous sur le site du fournisseur dans la fenêtre qui s’ouvre. Validez la double authentification si elle est demandée. Quand vos tarifs professionnels apparaissent, fermez la fenêtre pour vérifier la session.</p>
+        <p id="sessionLoginInstructions">STATION M reconnecte automatiquement les comptes activés du classeur local <code>mdp.xlsx</code>. Si une validation est demandée, ouvrez Chrome, connectez-vous et fermez la fenêtre dès que vos tarifs professionnels apparaissent.</p>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
           <button type="button" class="btn btn-primary" id="launchBrowserLoginBtn">Ouvrir Chrome et me connecter</button>
           <button type="button" class="btn" id="testSingleSessionBtn">Vérifier maintenant</button>
-          <button type="button" class="btn btn-danger" id="disconnectSessionBtn" style="display:none;">Déconnecter</button>
+          <button type="button" class="btn btn-danger" id="disconnectSessionBtn" title="Suspendre aussi la reconnexion automatique de ce compte" style="display:none;">Déconnecter</button>
         </div>
         <p id="sessionWindowsHelp">Si Station M fonctionne en service Windows, ouvrez <code>Connecter-Chrome-B2B.bat</code> sur le poste de la boutique.</p>
       </div>

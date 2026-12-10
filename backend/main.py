@@ -24,7 +24,7 @@ logger = logging.getLogger("station_m.api")
 from backend.classifier import PART_LABELS_FR, QUALITY_META, parse_query
 from backend.ipad import IPADS, IPAD_DISPLAY_PARTS
 from backend.pricing import aggregate_tiers, calculate_customer_price
-from backend.search_engine import resolve_demo_mode, stream_search_events
+from backend.search_engine import record_session_issue, resolve_demo_mode, stream_search_events
 from backend.suppliers.auth import (
     launch_chrome_login,
     onboard_session,
@@ -32,6 +32,7 @@ from backend.suppliers.auth import (
 )
 from backend.suppliers.connector import fetch_supplier_offers
 from backend.suppliers.parsers import parse_euro_price
+from backend.suppliers.recovery import maintain_sessions
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
@@ -43,10 +44,14 @@ async def lifespan(_app: FastAPI):
 
     db.init_db()
     usb_manager.start()
+    stop_recovery = asyncio.Event()
+    recovery = asyncio.create_task(maintain_sessions(stop_recovery))
     try:
         yield
     finally:
+        stop_recovery.set()
         await usb_manager.stop()
+        await recovery
 
 
 app = FastAPI(
@@ -188,7 +193,9 @@ async def api_search_snapshot(
     )
     all_offers: list[dict[str, Any]] = []
     statuses = []
-    for r in results:
+    for supplier, r in zip(active_suppliers, results):
+        if not use_demo:
+            record_session_issue(supplier, r)
         statuses.append(
             {
                 "supplier_id": r.supplier_id,

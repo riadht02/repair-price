@@ -631,6 +631,9 @@ def init_db(db_path: Path | None = None) -> None:
             conn.execute("ALTER TABLE suppliers ADD COLUMN session_epoch INTEGER NOT NULL DEFAULT 0")
         if "last_message" not in cols:
             conn.execute("ALTER TABLE suppliers ADD COLUMN last_message TEXT NOT NULL DEFAULT ''")
+        if "auto_login_paused" not in cols:
+            conn.execute("ALTER TABLE suppliers ADD COLUMN auto_login_paused INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE suppliers SET auto_login_paused=1 WHERE last_message='Session déconnectée'")
 
         # Seed settings
         for k, v in DEFAULT_SETTINGS.items():
@@ -747,7 +750,7 @@ def candidate_session(supplier_id: str) -> Iterator[Path]:
 def install_session(supplier_id: str, candidate: Path, epoch: int, status: str, message: str) -> bool:
     with get_conn() as conn:
         changed = conn.execute(
-            "UPDATE suppliers SET session_epoch=session_epoch+1, last_status=?, last_message=?, last_checked_at=? "
+            "UPDATE suppliers SET session_epoch=session_epoch+1, auto_login_paused=0, last_status=?, last_message=?, last_checked_at=? "
             "WHERE id=? AND session_epoch=?",
             (status, message, time.time(), supplier_id, epoch),
         ).rowcount
@@ -758,7 +761,7 @@ def install_session(supplier_id: str, candidate: Path, epoch: int, status: str, 
 
 def disconnect_session(supplier_id: str) -> None:
     with get_conn() as conn:
-        conn.execute("UPDATE suppliers SET session_epoch=session_epoch+1, last_status='disconnected', "
+        conn.execute("UPDATE suppliers SET session_epoch=session_epoch+1, auto_login_paused=1, last_status='disconnected', "
                      "last_message='Session déconnectée', last_checked_at=? WHERE id=?", (time.time(), supplier_id))
         clear_session_cookies(supplier_id)
 

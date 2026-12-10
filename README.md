@@ -27,7 +27,14 @@ Prérequis : **Python 3.10+** installé ([python.org/downloads](https://www.pyth
 
 *(Optionnel, uniquement pour le bouton « Ouvrir Chromium » en lancement ponctuel : exécutez une fois `.venv/bin/playwright install chromium` sur Mac/Linux ou `.venv\Scripts\playwright.exe install chromium` sur Windows. En mode Service Windows, lancez `Connecter-Chrome-B2B.bat` sur le poste de la boutique.)*
 
-## Connexion à vos comptes B2B (sans stocker de mot de passe)
+## Reconnexion automatique des comptes B2B
+
+STATION M lit le fichier local `mdp.xlsx` à la racine de l’application. Gardez les en-têtes **Fournisseur**, **Login** et **MDP**, avec une seule ligne par fournisseur et les mots de passe au format texte. Une modification enregistrée dans Excel est prise en compte pendant le fonctionnement de l’application.
+
+En mode réel, STATION M surveille les comptes activés du classeur. Après un délai dépassé, il vérifie les tarifs avec la session existante. Si la connexion a expiré ou manque, il ouvre le formulaire officiel en arrière-plan avec Chrome, Edge ou Chromium et vérifie les prix avant d’enregistrer la nouvelle session. Un site indisponible est réessayé plus tard. Un formulaire refusé ou une double authentification nécessite une intervention dans Chrome. Le bouton **Déconnecter** suspend la reconnexion de ce compte jusqu’à la prochaine connexion manuelle.
+
+### Connexion manuelle
+
 1. Ouvrez l'onglet **Fournisseurs** (9 grossistes actifs par défaut : DeshGSM, Utopya, Tout-Pour-Phone, Mobilax, LCD-Phone, Pieces2Mobile, Jen's Mobiles, AxessPOP, France Access — plus 8 grossistes complémentaires préconfigurés en désactivé prêts à activer après création de compte : World iTech, SOSav, Brico-Phone, M-Électronique, Foneday, cPix, Horepa, MyPart).
 2. Cliquez sur **Ouvrir Chrome et me connecter** et saisissez vos identifiants sur le site du fournisseur. Terminez la double authentification, affichez vos prix professionnels puis fermez la fenêtre. Station M vérifie la session avant de remplacer une connexion existante. Pour importer une connexion déjà ouverte, choisissez **Session Chrome existante**.
 3. Le voyant vert indique que Station M a pu lire les tarifs. Pour un fournisseur public, il indique la disponibilité des prix publics. Une vérification indisponible laisse la session enregistrée. En cas de refus temporaire du fournisseur, Station M affiche la date de reprise possible. Vous pouvez continuer à utiliser les catalogues CSV pendant la pause.

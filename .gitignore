@@ -3,6 +3,8 @@ __pycache__/
 .venv/
 venv/
 data/
+/mdp.xlsx
+/~$mdp.xlsx
 *.db
 *.db-wal
 *.db-shm

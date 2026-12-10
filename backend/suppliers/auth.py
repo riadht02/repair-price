@@ -162,6 +162,8 @@ def _sync_refresh_mobilax_token(
                     rejected = True
                 if resp.status == 200:
                     sess = json.loads(resp.data.decode("utf-8", errors="replace"))
+                    if sess in ({}, None):
+                        rejected = True
                     new_tok, new_rt = _extract_mobilax_tokens_from_payload(sess)
                     cid = _extract_mobilax_customer_id(sess)
                     if new_tok or new_rt or cid is not None:
@@ -525,7 +527,7 @@ _onboarding_locks = defaultdict(threading.Lock)
 _recent_imports = {}
 
 
-def onboard_session(supplier, **fields):
+def onboard_session(supplier, *, verified_only=False, **fields):
     sid = supplier["id"]
     if db.supplier_pause_until(sid) > time.time():
         return {"ok": False, "active": False, "saved": False, "session_state": "paused",
@@ -551,14 +553,14 @@ def onboard_session(supplier, **fields):
             if not db.has_saved_session(sid):
                 raise ValueError("Aucune donnée de session valide pour ce fournisseur.")
             signature = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).digest()
-            key = (db.DB_PATH, sid)
+            key = (db.DB_PATH, sid, verified_only)
             recent = _recent_imports.get(key)
             if (recent and recent[:2] == (supplier["session_epoch"], signature) and time.monotonic() < recent[2]
                     and (not recent[3]["saved"] or recent[3]["session_state"] == supplier.get("session_state"))):
                 return {**recent[3], "cached": True}
             check = _sync_verify_supplier_session(supplier, 6, persist=False)
             saved = False
-            if check["active"] or (not previous and check["session_state"] in ("paused", "unverified")):
+            if check["active"] or (not verified_only and not previous and check["session_state"] in ("paused", "unverified")):
                 saved = db.install_session(sid, candidate, supplier["session_epoch"], check["status"], check["message"])
                 if not saved:
                     return {"ok": False, "active": False, "saved": False, "message": "Connexion annulée ou remplacée."}
@@ -591,11 +593,68 @@ def _filter_supplier_cookies(cookies, base_url, *, allow_unscoped=False):
     return kept
 
 
-def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
-    """Launch the shop PC's existing Chrome/Edge (or Playwright Chromium) so the user logs in once easily."""
+class ManualLoginRequired(Exception):
+    """The supplier needs the operator to finish signing in."""
+
+
+def _official_origin(url, official_url):
+    dest, official = urllib.parse.urlsplit(url), urllib.parse.urlsplit(official_url)
+    host = official.netloc.lower().removeprefix("www.")
+    return dest.scheme == "https" and dest.netloc.lower() in (host, "www." + host)
+
+
+def _submit_saved_login(page, supplier, account):
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+
+    base_url = supplier["base_url"]  # pinned to the built-in supplier before navigation
+    if not _official_origin(page.url, base_url):
+        raise ManualLoginRequired
+    refuse = page.get_by_role("button", name=re.compile(r"^(tout refuser|continuer sans accepter)$", re.I)).first
+    if refuse.is_visible():
+        refuse.click(timeout=3000)
+    password = page.locator('input[type="password"]:visible:not([autocomplete="new-password"])')
+    form = page.locator("form:visible").filter(has=password).first
+    try:
+        form.wait_for(timeout=10000)
+    except BrowserTimeout:
+        raise ManualLoginRequired from None
+    username = form.locator(
+        'input:is([type="email"], [autocomplete="username"], [name*="email" i], '
+        '[type="text"], [type="tel"], :not([type])):visible'
+    ).first
+    secret = form.locator('input[type="password"]:visible').first
+    if not username.count() or not _official_origin(page.url, base_url):
+        raise ManualLoginRequired
+    # Check the resolved action (including <base> and submit button overrides).
+    actions = form.evaluate("f => [f.action, ...Array.from(f.querySelectorAll('[formaction]'), b => b.formAction)]")
+    if not all(_official_origin(url, base_url) for url in actions):
+        raise ManualLoginRequired
+    if page.locator('input[autocomplete="one-time-code"]:visible').count():
+        raise ManualLoginRequired
+    current = db.get_supplier(supplier["id"])
+    if (not current or not current["enabled"] or not current["requires_auth"] or current["auto_login_paused"]
+            or current["pause_until"] > time.time() or current["session_epoch"] != supplier["session_epoch"]):
+        raise SupplierPaused
+    username.fill(account[0], timeout=4000)
+    secret.fill(account[1], timeout=4000)
+    submit = form.locator('button[type="submit"]:visible, input[type="submit"]:visible').first
+    if submit.count():
+        submit.click(timeout=8000)
+    else:
+        secret.press("Enter", timeout=8000)
+    try:
+        secret.wait_for(state="hidden", timeout=12000)
+    except BrowserTimeout:
+        raise ManualLoginRequired from None
+    if page.locator('input[autocomplete="one-time-code"]:visible').count():
+        raise ManualLoginRequired
+
+
+def _sync_launch_chrome_login(supplier: dict[str, Any], account: tuple[str, str] | None = None) -> dict[str, Any]:
+    """Capture a verified session from an interactive or unattended supplier sign-in."""
     if db.supplier_pause_until(supplier["id"]) > time.time():
         return {"ok": False, "session_state": "paused", "message": "Connexion en pause à la demande du fournisseur."}
-    if os.name == "nt" and os.environ.get("STATION_M_SERVICE") == "1":
+    if account is None and os.name == "nt" and os.environ.get("STATION_M_SERVICE") == "1":
         return {"ok": False, "message": "Sur le poste de la boutique, lancez Connecter-Chrome-B2B.bat "
                                         "ou utilisez « Session Chrome existante »."}
 
@@ -603,6 +662,10 @@ def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
 
     login_url = supplier.get("login_url") or supplier["base_url"]
     base_url = supplier["base_url"]
+    if account is not None:
+        official = next((s for s in db.DEFAULT_SUPPLIERS if s["id"] == supplier["id"]), None)
+        if not official or login_url != official["login_url"] or base_url.rstrip("/") != official["base_url"]:
+            raise ManualLoginRequired
     cookies: list[dict[str, Any]] = []
     captured_bearer: str = ""
     captured_refresh: str = ""
@@ -614,7 +677,7 @@ def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
         # Prefer system Chrome -> Edge -> bundled Playwright Chromium so no extra browser install is needed
         for channel in ("chrome", "msedge", None):
             try:
-                kwargs: dict[str, Any] = {"headless": False}
+                kwargs: dict[str, Any] = {"headless": account is not None}
                 if channel:
                     kwargs["channel"] = channel
                 browser = p.chromium.launch(**kwargs)
@@ -683,7 +746,7 @@ def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
 
         def check_navigation(response):
             if (response.request.is_navigation_request() and response.frame == page.main_frame
-                    and urllib.parse.urlsplit(response.url).netloc == urllib.parse.urlsplit(base_url).netloc):
+                    and _official_origin(response.url, base_url)):
                 retry = response.headers.get("retry-after")
                 if response.status in (403, 429) or (response.status == 503 and retry):
                     db.pause_supplier(supplier["id"], retry_time(retry, time.time()))
@@ -692,7 +755,12 @@ def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
             page.on("request", _on_request)
             page.on("response", _on_response)
         page.on("response", check_navigation)
-        page.goto(login_url, wait_until="commit", timeout=30000)
+        navigation = page.goto(login_url, wait_until="domcontentloaded" if account is not None else "commit", timeout=30000)
+        if account is not None and navigation and navigation.status >= 500:
+            raise RuntimeError("Le site fournisseur est temporairement indisponible.")
+        if account is not None and detect_bot_challenge(page.content(), navigation.status if navigation else 200):
+            db.pause_supplier(supplier["id"], retry_time(None, time.time()))
+            raise SupplierPaused
 
         def _capture() -> None:
             nonlocal cookies
@@ -709,7 +777,16 @@ def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
         # Read the local browser context while the user completes sign-in.
         deadline = time.monotonic() + 600.0
         try:
-            while time.monotonic() < deadline:
+            if account is not None:
+                _submit_saved_login(page, supplier, account)
+                # Let post-login cookie and Mobilax API responses reach the context.
+                page.wait_for_load_state("domcontentloaded", timeout=10000)
+                if supplier["id"] == "mobilax" and not captured_bearer:
+                    try:
+                        page.wait_for_event("response", predicate=lambda _: bool(captured_bearer), timeout=5000)
+                    except Exception:
+                        pass
+            while account is None and time.monotonic() < deadline:
                 if page.is_closed() or not browser.is_connected():
                     break
                 _capture()
@@ -727,9 +804,10 @@ def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
     if time.monotonic() >= deadline:
         return {"ok": False, "saved": False, "message": "Délai de connexion écoulé. Vous pouvez rouvrir Chrome."}
     if cookies or captured_bearer or captured_refresh:
-        result = onboard_session(supplier, cookies=cookies or None, bearer_token=captured_bearer or None,
-                                 refresh_token=captured_refresh or None, customer_id=captured_customer_id)
-        return {**result, "cookies_saved": len(cookies) if result["saved"] else 0}
+        result = onboard_session(supplier, verified_only=account is not None, cookies=cookies or None,
+                                 bearer_token=captured_bearer or None, refresh_token=captured_refresh or None,
+                                 customer_id=captured_customer_id)
+        return {**result, "cookies_saved": len(cookies) if result.get("saved") else 0}
 
     return {
         "ok": False,
@@ -742,10 +820,10 @@ def _sync_launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
 _browser_logins = {}
 
 
-async def launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
+async def launch_chrome_login(supplier: dict[str, Any], *, account: tuple[str, str] | None = None) -> dict[str, Any]:
     if db.supplier_pause_until(supplier["id"]) > time.time():
         return {"ok": False, "session_state": "paused", "message": "Connexion en pause à la demande du fournisseur."}
-    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+    if account is None and sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         return {
             "ok": False,
             "needs_cookie_paste": True,
@@ -758,7 +836,8 @@ async def launch_chrome_login(supplier: dict[str, Any]) -> dict[str, Any]:
     sid = supplier["id"]
     if sid in _browser_logins:
         return {"ok": False, "message": "Une fenêtre de connexion est déjà ouverte pour ce fournisseur."}
-    task = asyncio.create_task(asyncio.to_thread(_sync_launch_chrome_login, supplier))
+    args = (supplier,) if account is None else (supplier, account)
+    task = asyncio.create_task(asyncio.to_thread(_sync_launch_chrome_login, *args))
     _browser_logins[sid] = task
     task.add_done_callback(lambda _: _browser_logins.pop(sid, None))
     return await asyncio.shield(task)

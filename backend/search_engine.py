@@ -20,6 +20,15 @@ def _sse(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def record_session_issue(supplier, result):
+    if result.source != "live" or not supplier["requires_auth"] or not supplier["has_session"]:
+        return
+    status = {"auth_required": "session_expired", "timeout": "session_error", "error": "session_error"}.get(result.status)
+    if status:
+        db.update_supplier_runtime(supplier["id"], status, result.latency_ms, result.message,
+                                   session_epoch=supplier["session_epoch"])
+
+
 def resolve_demo_mode(requested_mode: str, suppliers: list[dict[str, Any]], setting_mode: str) -> bool:
     """Decide whether to run live B2B crawl or Demo Mode."""
     mode = (requested_mode or setting_mode or "auto").lower()
@@ -207,14 +216,6 @@ async def stream_search_events(
                         session_epoch=supplier["session_epoch"],
                         message=f"Actif en recherche ({len(res.offers)} offre(s) · {res.latency_ms} ms)",
                     )
-                elif res.status == "auth_required" and supplier["requires_auth"] and supplier["has_session"]:
-                    db.update_supplier_runtime(
-                        res.supplier_id,
-                        "session_expired",
-                        res.latency_ms,
-                        session_epoch=supplier["session_epoch"],
-                        message=res.message or "Session expirée (connexion requise)",
-                    )
                 elif res.status == "blocked":
                     db.update_supplier_runtime(
                         res.supplier_id,
@@ -223,6 +224,8 @@ async def stream_search_events(
                         session_epoch=supplier["session_epoch"],
                         message=res.message or "Requêtes en pause à la demande du fournisseur.",
                     )
+                else:
+                    record_session_issue(supplier, res)
 
             if res.status == "ok" and res.offers:
                 if first_result_ms is None:
