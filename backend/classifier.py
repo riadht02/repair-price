@@ -791,6 +791,15 @@ def _panel_description(norm: str) -> str:
     return norm
 
 
+def marketing_comparison(norm: str) -> bool:
+    """A claim of equivalence or compatibility does not certify the part's origin."""
+    return bool(re.search(
+        r"\b(?:identique|similaire|equivalente?|comparable|proche|compatible) (?:a |de |avec )?"
+        r"(?:(?:l |la |un |une )?(?:ecran |dalle |piece )?(?:d )?)?(?:originale?|origine)\b|"
+        r"\b(?:comme l original|qualite originale? equivalent\w*|non originale?|non d origine)\b", norm,
+    ))
+
+
 def classify_quality(title: str, part_category: str) -> tuple[str, str]:
     """Classify a supplier product title into a normalized (quality_tier, quality_label)."""
     t = normalize_text(title)
@@ -808,6 +817,14 @@ def classify_quality(title: str, part_category: str) -> tuple[str, str]:
         return tier, str(meta_group[tier]["label"])
 
     if part_category == "ecran":
+        if marketing_comparison(t):
+            if re.search(r"\b(?:soft oled|hard oled|oled flexible|oled rigide)\b", t):
+                tier = "oled_compatible"
+            elif re.search(r"\b(?:in cell|incell|tft|ltps)\b", t):
+                tier = "premier_prix"
+            else:
+                tier = "a_verifier"
+            return tier, str(meta_group[tier]["label"])
         # 1. Original reconditioned / ReLife / Pulled / Refurb / PIEC (check BEFORE Service Pack!)
         if re.search(r"\b(?:piec|fog|rnw)\b", t) or any(
             k in t

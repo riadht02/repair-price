@@ -33,7 +33,7 @@ from backend.suppliers.parsers import (
     parse_melectronique_html,
     parse_supplier_response,
     parse_tout_pour_phone_product_html,
-    screen_detail_quality,
+    product_details,
 )
 
 # Shared keep-alive HTTP connection pool for minimal latency across concurrent requests
@@ -457,28 +457,25 @@ def _sync_fetch_foneday(
     return 200, items, auth_needed, ""
 
 
-def _apply_screen_detail(offer, body, parsed):
-    evidence = screen_detail_quality(body, parsed)
-    if evidence:
-        title = f'{offer["product_title"]} ({evidence})'
-        offer["product_title"] = title
-        offer["quality_tier"], offer["quality_label"] = classify_quality(title, "ecran")
+def _apply_product_details(offer, body, parsed):
+    data = product_details(body, parsed)
+    if data is not None:
+        db.save_product_details(offer, parsed.part_category, data)
 
 
-async def _check_ambiguous_screens(supplier, parsed, offers, deadline):
+async def _check_ambiguous_offers(supplier, parsed, offers, deadline):
     # Reuse the supplier's request limits. Supplementary lookups must never lose a priced listing.
     base = urlsplit(supplier["base_url"])
     pending = {}
-    for offer in offers:
-        if offer["quality_tier"] != "a_verifier":
-            continue
+    for offer in db.apply_product_quality(offers, parsed.part_category, fresh_listing=True):
         url = offer["product_url"]
         try:
             target = urlsplit(url or "")
         except ValueError:
             continue
         if (target.scheme == "https" and target.netloc == base.netloc
-                and re.search(r"ecran|display|screen|lcd|oled", unquote(target.path), re.I)):
+                and re.search(r"ecran|display|screen|lcd|oled|batterie|battery|connecteur|vitre|camera|coque|cache-arriere",
+                              unquote(target.path), re.I)):
             pending.setdefault(url, []).append(offer)
     cookies = db.get_session_cookie_header(supplier["id"]) if pending else ""
     for url, group in list(pending.items())[:2]:
@@ -489,9 +486,9 @@ async def _check_ambiguous_screens(supplier, parsed, offers, deadline):
             code, _, body = await asyncio.wait_for(
                 asyncio.to_thread(_sync_http_get, url, cookies, remaining), timeout=remaining,
             )
-            if code == 200 and not detect_login_page(body):
+            if code == 200 and not detect_login_page(body) and not detect_bot_challenge(body, code):
                 for offer in group:
-                    _apply_screen_detail(offer, body, parsed)
+                    _apply_product_details(offer, body, parsed)
             elif code in (401, 403, 429):
                 break
         except (SupplierPaused, asyncio.TimeoutError, urllib3.exceptions.HTTPError, OSError):
@@ -512,9 +509,11 @@ async def fetch_supplier_offers(
     ):
         try:
             result = await _fetch_supplier_offers(supplier, parsed, timeout_sec=timeout_sec, demo_mode=demo_mode)
-            if (parsed.part_category == "ecran" and result.source == "live" and result.offers
-                    and supplier["id"] != "tout_pour_phone"):
-                await _check_ambiguous_screens(supplier, parsed, result.offers, deadline)
+            if result.offers:
+                if result.source == "live" and supplier["id"] != "tout_pour_phone":
+                    await _check_ambiguous_offers(supplier, parsed, result.offers, deadline)
+                else:
+                    db.apply_product_quality(result.offers, parsed.part_category, fresh_listing=True)
             if result.source != "live" or (result.status == "ok" and result.offers):
                 return result
             if db.supplier_pause_until(supplier["id"]) <= time.time():
@@ -783,8 +782,7 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
                             "fetched_at": now,
                         }
                     )
-                    if tier == "a_verifier":
-                        _apply_screen_detail(offers[-1], html_p, parsed)
+                    _apply_product_details(offers[-1], html_p, parsed)
                 elif info["price_ht"] is not None and not info["is_pro"]:
                     guest_price_count += 1
                 elif detect_login_gate(html_p):
@@ -1309,6 +1307,7 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
                 "product_url": prod.url,
                 "sku": prod.sku,
                 "price_ht": normalized_ht,
+                "quality_badge": prod.quality_badge,
                 "in_stock": prod.in_stock,
                 "quality_tier": tier,
                 "quality_label": label,

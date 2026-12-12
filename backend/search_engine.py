@@ -10,7 +10,7 @@ from contextlib import aclosing
 from typing import Any, AsyncIterator
 
 from backend import db
-from backend.classifier import is_plausible_part_price, parse_query, title_matches_query
+from backend.classifier import QUALITY_META, is_plausible_part_price, parse_query, title_matches_query
 from backend.pricing import aggregate_tiers
 from backend.suppliers.connector import SupplierFetchResult, fetch_supplier_offers
 
@@ -160,7 +160,7 @@ async def stream_search_events(raw_query: str, *, force_refresh: bool = False, m
 
 
 async def search_events(raw_query: str, *, force_refresh: bool = False, mode: str = "auto",
-                        snapshot: bool = False) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+                        snapshot: bool = False, cache_only: bool = False) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     t_start = time.perf_counter()
     parsed = parse_query(raw_query)
     settings = db.get_settings()
@@ -182,6 +182,8 @@ async def search_events(raw_query: str, *, force_refresh: bool = False, mode: st
             "query_key": parsed.query_key,
             "part_category": parsed.part_category,
             "part_label": parsed.part_label,
+            "quality_options": {k: v["short"] for k, v in
+                                QUALITY_META.get(parsed.part_category, QUALITY_META["default"]).items()},
             "device_model": parsed.device_model,
             "search_terms": parsed.search_terms,
             "query_issue": parsed.query_issue,
@@ -242,7 +244,7 @@ async def search_events(raw_query: str, *, force_refresh: bool = False, mode: st
         running = any(worker_key[:-2] == key for worker_key in _inflight)
         refresh = force_refresh and key not in _refreshes and not running
         cached, oldest_ts = ({}, None) if refresh else _cached_results(parsed, suppliers_by_id, use_demo, ttl_hours)
-        pending = [sup for sup in active_suppliers if sup["id"] not in cached]
+        pending = [] if cache_only else [sup for sup in active_suppliers if sup["id"] not in cached]
         cache_info = {
             "from_cache": bool(cached) and not pending,
             "cached_at": oldest_ts,

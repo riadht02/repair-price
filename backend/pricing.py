@@ -179,7 +179,10 @@ def aggregate_tiers(
             str(offer.get("product_url") or ""),
         )
         p_specs = extract_part_specs(title_str)
-        if part_category == "ecran" and offer["quality_tier"] == "original" and has_compatible_frame(title_str):
+        frame = offer.get("quality_info", {}).get("facts", {}).get("frame") == "compatible"
+        if frame and not has_compatible_frame(title_str):
+            p_specs = " · ".join(filter(None, (p_specs, "Châssis compatible")))
+        if part_category == "ecran" and offer["quality_tier"] == "original" and (frame or has_compatible_frame(title_str)):
             brand_label, brand_known = "Dalle d’origine", True
         offer = {
             **offer,
@@ -234,7 +237,8 @@ def aggregate_tiers(
         )
         meta = get_quality_meta(part_category, tier_key)
         if part_category == "ecran" and tier_key == "original" and any(
-            has_compatible_frame(o["product_title"]) for o in sorted_offers
+            has_compatible_frame(o["product_title"]) or o.get("quality_info", {}).get("facts", {}).get("frame") == "compatible"
+            for o in sorted_offers
         ):
             meta = {
                 **meta,

@@ -20,8 +20,10 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
+from backend import product_quality
+
 from backend.classifier import (
-    MIN_PART_PRICE_HT, ParsedQuery, classify_quality, is_plausible_part_price, screen_offer_title, title_matches_query,
+    MIN_PART_PRICE_HT, ParsedQuery, QUALITY_META, is_plausible_part_price, screen_offer_title, title_matches_query,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -547,6 +549,17 @@ def init_db(db_path: Path | None = None) -> None:
             CREATE INDEX IF NOT EXISTS idx_price_cache_query
                 ON price_cache (query_key, supplier_id);
 
+            CREATE TABLE IF NOT EXISTS product_quality (
+                product_id TEXT PRIMARY KEY,
+                supplier_id TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT '',
+                checked_at REAL NOT NULL DEFAULT 0,
+                reference TEXT NOT NULL DEFAULT '',
+                reference_at REAL NOT NULL DEFAULT 0,
+                manual_tier TEXT NOT NULL DEFAULT ''
+            );
+
             CREATE TABLE IF NOT EXISTS search_misses (
                 query_key TEXT NOT NULL,
                 supplier_id TEXT NOT NULL,
@@ -636,6 +649,8 @@ def init_db(db_path: Path | None = None) -> None:
         )
 
         # Safe incremental column migration for existing shop SQLite databases
+        if "quality_badge" not in {r[1] for r in conn.execute("PRAGMA table_info(price_cache)")}:
+            conn.execute("ALTER TABLE price_cache ADD COLUMN quality_badge TEXT NOT NULL DEFAULT ''")
         cols = {r[1] for r in conn.execute("PRAGMA table_info(suppliers)").fetchall()}
         if "pause_until" not in cols:
             conn.execute("ALTER TABLE suppliers ADD COLUMN pause_until REAL NOT NULL DEFAULT 0")
@@ -1218,6 +1233,7 @@ def delete_supplier(supplier_id: str, db_path: Path | None = None) -> None:
     clear_session_cookies(supplier_id)
     with get_conn(db_path) as conn:
         _invalidate_supplier_cache(conn, supplier_id)
+        conn.execute("DELETE FROM product_quality WHERE supplier_id=?", (supplier_id,))
         conn.execute("DELETE FROM suppliers WHERE id = ?", (supplier_id,))
         conn.execute("DELETE FROM catalog_items WHERE supplier_id = ?", (supplier_id,))
 
@@ -1329,6 +1345,84 @@ def get_cached_misses(query_key: str, ttl_hours: float, demo: bool) -> list[dict
         return [dict(row) for row in rows]
 
 
+def apply_product_quality(offers, category, conn=None, *, fresh_listing=False):
+    """Read all relevant sheets in one query, including on an ordinary price cache hit."""
+    if not offers:
+        return []
+    if conn is None:
+        with get_conn() as connection:
+            return apply_product_quality(offers, category, connection, fresh_listing=fresh_listing)
+    keys = [product_quality.product_id(o, category) for o in offers]
+    saved = {}
+    for start in range(0, len(keys), 500):
+        batch = keys[start:start + 500]
+        marks = ",".join("?" for _ in batch)
+        for row in conn.execute(f"SELECT * FROM product_quality WHERE product_id IN ({marks})", batch):
+            saved[row["product_id"]] = row
+    now = time.time()
+    pending = []
+    for key, offer in zip(keys, offers):
+        record = saved.get(key)
+        if fresh_listing and record and record["signature"] != product_quality.listing_signature(offer):
+            conn.execute("DELETE FROM product_quality WHERE product_id=? AND signature=?", (key, record["signature"]))
+            record = None
+        if product_quality.explain(offer, category, record, now):
+            pending.append(offer)
+    return pending
+
+
+def save_product_details(offer, category, data):
+    key = product_quality.product_id(offer, category)
+    signature = product_quality.listing_signature(offer)
+    encoded = json.dumps(data, sort_keys=True, ensure_ascii=False)
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        previous = conn.execute("SELECT * FROM product_quality WHERE product_id=?", (key,)).fetchone()
+        same = previous and previous["signature"] == signature
+        manual = previous["manual_tier"] if same and previous["details"] in ("", encoded) else ""
+        reference = data.get("reference", "")
+        reference_at = now if reference else 0
+        if not reference and same and previous["reference_at"] > now - product_quality.REFERENCE_TTL:
+            reference, reference_at = previous["reference"], previous["reference_at"]
+        conn.execute(
+            """INSERT OR REPLACE INTO product_quality
+               (product_id, supplier_id, signature, details, checked_at, reference, reference_at, manual_tier)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (key, offer["supplier_id"], signature, encoded, now, reference, reference_at, manual),
+        )
+        apply_product_quality([offer], category, conn)
+
+
+def validate_offer_quality(query_key, supplier_id, product_id, version, tier):
+    """Only allow updates to a real, current price listing the technician actually viewed."""
+    category = query_key.partition(":")[0]
+    allowed = QUALITY_META.get(category, QUALITY_META["default"])
+    if tier and tier not in allowed:
+        raise ValueError("Gamme invalide pour cette pièce.")
+    cutoff = time.time() - float(get_settings()["cache_ttl_hours"]) * 3600
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute("""SELECT * FROM price_cache WHERE supplier_id=? AND query_key=?
+                               AND raw_source!='demo' AND fetched_at>?""", (supplier_id, query_key, cutoff))
+        for row in rows:
+            offer = dict(row)
+            if category == "ecran":
+                offer["product_title"] = screen_offer_title(offer["product_title"], offer["product_url"], offer["sku"])
+            if product_quality.product_id(offer, category) != product_id:
+                continue
+            apply_product_quality([offer], category, conn)
+            if version != offer["quality_info"]["version"]:
+                break
+            signature = product_quality.listing_signature(offer)
+            conn.execute("DELETE FROM product_quality WHERE product_id=? AND signature!=?", (product_id, signature))
+            conn.execute("""INSERT INTO product_quality (product_id, supplier_id, signature, manual_tier)
+                            VALUES (?,?,?,?) ON CONFLICT(product_id) DO UPDATE SET manual_tier=excluded.manual_tier""",
+                         (product_id, supplier_id, signature, tier))
+            return
+    raise ValueError("Cette offre a changé ou a expiré. Relancez la recherche avant de la valider.")
+
+
 def get_cached_offers(
     query_key: str,
     ttl_hours: float = 1.0,
@@ -1350,8 +1444,8 @@ def get_cached_offers(
             d["in_stock"] = bool(d["in_stock"])
             if query_key.startswith("ecran:"):
                 d["product_title"] = screen_offer_title(d["product_title"], d["product_url"], d["sku"])
-                d["quality_tier"], d["quality_label"] = classify_quality(d["product_title"], "ecran")
             out.append(d)
+        apply_product_quality(out, query_key.partition(":")[0], conn)
         return out
 
 
@@ -1388,8 +1482,8 @@ def store_supplier_offers(
                 """
                 INSERT INTO price_cache
                     (query_key, supplier_id, supplier_name, product_title, product_url,
-                     sku, price_ht, in_stock, quality_tier, quality_label, raw_source, fetched_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     sku, price_ht, in_stock, quality_tier, quality_label, raw_source, fetched_at, quality_badge)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     query_key,
@@ -1404,6 +1498,7 @@ def store_supplier_offers(
                     o["quality_label"],
                     o.get("raw_source", "live"),
                     float(o.get("fetched_at", now)),
+                    o.get("quality_badge", ""),
                 ),
             )
 

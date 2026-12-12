@@ -98,6 +98,14 @@ class CsvCatalogPayload(BaseModel):
     csv_text: str
 
 
+class QualityValidation(BaseModel):
+    query: str = Field(min_length=2, max_length=300)
+    supplier_id: str
+    product_id: str = Field(min_length=64, max_length=64)
+    version: str = Field(min_length=64, max_length=64)
+    tier: str
+
+
 class PricingRulePayload(BaseModel):
     id: int | None = None
     part_category: str = "ecran"
@@ -655,6 +663,20 @@ async def api_multi_part_stream(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/api/offers/quality")
+async def api_validate_quality(payload: QualityValidation) -> dict[str, Any]:
+    parsed = parse_query(payload.query)
+    try:
+        db.validate_offer_quality(parsed.query_key, payload.supplier_id, payload.product_id,
+                                  payload.version, payload.tier)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    async for event, result in search_events(payload.query, mode="live", snapshot=True, cache_only=True):
+        if event == "done":
+            return result
+    raise HTTPException(status_code=409, detail="Aucune offre locale disponible.")
 
 
 @app.get("/api/cache/stats")

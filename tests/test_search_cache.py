@@ -99,12 +99,12 @@ class SearchCacheTests(unittest.IsolatedAsyncioTestCase):
         shop = db.get_supplier("pieces2mobile")
         parsed = parse_query("écran iPhone 15 Pro Max")
         title = "Écran iPhone 15 Pro Max OEM"
-        offers = [dict(product_title=title, product_url=url, quality_tier="a_verifier")
+        offers = [dict(supplier_id=shop["id"], product_title=title, product_url=url, quality_tier="a_verifier")
                   for url in ["https://other.invalid/ecran"] +
                   [f"{shop['base_url']}/ecran-{i}.html" for i in [1, 1, 2, 3]]]
         body = f"<h1>{title}</h1>Type : Origine État : Reconditionné"
         with patch.object(connector, "_sync_http_get", return_value=(200, "text/html", body)) as get:
-            await connector._check_ambiguous_screens(shop, parsed, offers, time.perf_counter() + 5)
+            await connector._check_ambiguous_offers(shop, parsed, offers, time.perf_counter() + 5)
         self.assertEqual(get.call_count, 2)
         self.assertEqual([o["quality_tier"] for o in offers],
                          ["a_verifier", "original_recond", "original_recond", "original_recond", "a_verifier"])
@@ -150,9 +150,9 @@ class SearchCacheTests(unittest.IsolatedAsyncioTestCase):
                                           "ecran")[0], "oled_compatible")
         self.assertEqual(classify_quality("Écran compatible Samsung S25 Ultra GH82-36387A",
                                           "ecran")[0], "a_verifier")
-        ambiguous = dict(product_title=title.replace("Original Assembled", "OEM"),
+        ambiguous = dict(supplier_id="mobilax", product_title=title.replace("Original Assembled", "OEM"),
                          quality_tier="a_verifier")
-        connector._apply_screen_detail(ambiguous, page, parsed)
+        connector._apply_product_details(ambiguous, page, parsed)
         self.assertEqual(ambiguous["quality_tier"], "original")
 
         db.store_supplier_offers(parsed.query_key, "mobilax", [

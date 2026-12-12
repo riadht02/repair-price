@@ -432,6 +432,7 @@ function startSearch(query, { forceRefresh = false } = {}) {
     state.currentDeviceModel = data.device_model;
     state.currentQueryKey = data.query_key || "";
     state.currentMode = data.mode;
+    state.qualityOptions = data.quality_options || {};
     renderIpadDisplayOptions(data);
 
     $("#streamQueryTitle").textContent = `${data.part_label} — ${data.device_model.toUpperCase()}`;
@@ -603,6 +604,84 @@ function selectInspectorTier(tierKey, { showAll = false } = {}) {
   });
 
   renderTierInspector(state.currentTiers, { fromHistoryFallback: state.fromHistoryFallback });
+}
+
+function showQualityDetails(offer) {
+  const info = offer.quality_info;
+  const dialog = $("#qualityDialog");
+  const options = state.qualityOptions;
+  const query = state.currentQuery;
+  const labels = {
+    reference: "Référence fabricant", quality: "Qualité", condition: "État",
+    technology: "Technologie", frame: "Châssis", badge: "Badge fournisseur",
+  };
+  const canEdit = offer.raw_source !== "demo" && state.currentMode === "live";
+  const facts = Object.entries(info.facts).map(([field, value]) =>
+    `<dt>${esc(labels[field] || field)}</dt><dd>${esc(value)}</dd>`).join("");
+  dialog.innerHTML = `
+    <header>
+      <h2 id="qualityHeading">Pourquoi ce classement ?</h2>
+      <button type="button" class="btn btn-sm" data-close>Fermer</button>
+    </header>
+    <p class="quality-product"><strong>${esc(offer.supplier_name)}</strong> · ${esc(offer.product_title)}</p>
+    <section>
+      <strong>${esc(offer._tierLabel || offer.quality_label)}</strong>
+      <span class="pill ${info.manual ? "pill-green" : canQuote(offer) ? "pill-accent" : "pill-amber"}">
+        ${info.manual ? "Validé en atelier" : "Confiance " + esc(info.confidence.toLowerCase())}
+      </span>
+      <dl>
+        <dt>Source</dt><dd>${esc(info.source)}</dd>
+        ${info.manual ? `<dt>Classement automatique</dt><dd>${esc(options[info.automatic])}</dd>` : ""}
+        ${facts}
+        ${info.checked_at ? `<dt>Fiche consultée</dt><dd>${esc(formatDateFr(info.checked_at))}</dd>` : ""}
+      </dl>
+      <p>${esc(info.reason)}</p>
+    </section>
+    ${canEdit ? `<form>
+      <label for="validatedTier">Qualité vérifiée par le technicien</label>
+      <select class="input" id="validatedTier">
+        ${Object.entries(options).map(([key, label]) => `<option value="${esc(key)}"
+          ${offer.quality_tier === key ? "selected" : ""}>${esc(label)}</option>`).join("")}
+      </select>
+      <p>Cette décision reste valable jusqu’à la détection d’une modification de la fiche. Les devis déjà au panier restent inchangés.</p>
+      <div role="alert"></div>
+      <footer>
+        ${info.manual ? '<button type="submit" class="btn btn-sm" data-reset>Revenir au classement automatique</button>' : ""}
+        <button type="submit" class="btn btn-primary">Valider la qualité</button>
+      </footer>
+    </form>` : ""}`;
+  dialog.querySelector("[data-close]").onclick = () => dialog.close();
+  dialog.querySelector("form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const tier = event.submitter?.hasAttribute("data-reset") ? "" : $("#validatedTier").value;
+    const buttons = form.querySelectorAll("button");
+    buttons.forEach(btn => btn.disabled = true);
+    try {
+      if (state.eventSource || state.multiPartSource || state.currentQuery !== query) {
+        throw new Error("Attendez la fin de la recherche pour valider cette offre.");
+      }
+      const data = await api("/api/offers/quality", {
+        method: "POST",
+        body: JSON.stringify({ query, supplier_id: offer.supplier_id, product_id: info.product_id,
+                               version: info.version, tier }),
+      });
+      if (state.currentQuery !== query || state.eventSource || dialog.querySelector("form") !== form) return;
+      dialog.close();
+      state.selectedTierKey = tier || info.automatic;
+      state.inspectorShowAll = false;
+      state.offerFilterBrand = "";
+      renderTiers(data.tiers, { fromCache: true });
+      showSearchOrigin(data);
+      $("#streamStatusPill").textContent = `Recalcul local · ${data.total_offers} offres`;
+      toast(tier ? "Qualité validée" : "Classement automatique rétabli", "ok");
+    } catch (error) {
+      form.querySelector("[role=alert]").textContent = error.message;
+    } finally {
+      buttons.forEach(btn => btn.disabled = false);
+    }
+  });
+  dialog.showModal();
 }
 
 function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
@@ -788,7 +867,7 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
     `;
   } else {
     const rowsHtml = filtered
-      .map((o) => {
+      .map((o, index) => {
         const href = getOfferUrl(o);
         const priceHt = Number(o.price_ht || 0);
         const isBest = canQuote(o) && Math.abs(priceHt - bestInStockHt) < 0.005 && (o.in_stock || inStockPrices.length === 0);
@@ -842,6 +921,9 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
               <div class="title-cell">
                 ${tierTag}
                 <span class="offer-title-lg">${esc(o.product_title)}</span>
+                ${o.quality_info ? `<button type="button" class="quality-link" data-quality-index="${index}">
+                  ${o.quality_info.manual ? "Validé en atelier" : esc(o.quality_info.source)} · Pourquoi ce classement ?
+                </button>` : ""}
               </div>
             </td>
             <td class="col-price">
@@ -934,6 +1016,9 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
     if (state.currentQuery) startSearch(state.currentQuery, { forceRefresh: true });
   });
   if (mount.querySelector("#inspectorRefreshLiveBtn")) updateRefreshButtons();
+  mount.querySelectorAll("[data-quality-index]").forEach((button) => {
+    button.onclick = () => showQualityDetails(filtered[Number(button.dataset.qualityIndex)]);
+  });
   mount.querySelectorAll("tbody tr[data-offer-href]").forEach((row) => {
     row.addEventListener("click", (e) => {
       if (e.target.closest("a, button")) return;
@@ -941,6 +1026,7 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
       if (href && href !== "#") window.open(href, "_blank", "noopener,noreferrer");
     });
     row.addEventListener("keydown", (e) => {
+      if (e.target !== row) return;
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         const href = row.dataset.offerHref;
@@ -3870,6 +3956,7 @@ function wireEvents() {
 
   // Global counter keyboard shortcuts: "/" focuses search, "C" toggles client display mode, "Esc" closes modals & drawers
   document.addEventListener("keydown", (e) => {
+    if ($("#qualityDialog")?.open) return;
     const tag = (e.target && e.target.tagName) || "";
     const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
