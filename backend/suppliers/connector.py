@@ -9,7 +9,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote, quote_plus, unquote, urlencode
+from urllib.parse import quote, quote_plus, unquote, urlencode, urlsplit
 
 import urllib3
 
@@ -18,6 +18,7 @@ from backend.classifier import (
     ParsedQuery,
     classify_quality,
     is_plausible_part_price,
+    screen_offer_title,
     title_matches_query,
 )
 from backend.suppliers.demo_data import DEMO_LATENCIES_MS, get_demo_products_for_supplier
@@ -32,6 +33,7 @@ from backend.suppliers.parsers import (
     parse_melectronique_html,
     parse_supplier_response,
     parse_tout_pour_phone_product_html,
+    screen_detail_quality,
 )
 
 # Shared keep-alive HTTP connection pool for minimal latency across concurrent requests
@@ -229,7 +231,13 @@ def _sync_http_get(
         ),
     )
     content_type = resp.headers.get("Content-Type", "")
-    body = (resp.data or b"").decode("utf-8", errors="replace")
+    # Jen's Mobiles serves Latin-1 pages, including accented quality labels.
+    raw = resp.data or b""
+    try:
+        body = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        charset = "cp1252" if re.search(r"iso-8859-1\b|windows-1252", content_type, re.I) else "utf-8"
+        body = raw.decode(charset, errors="replace")
     return int(resp.status), content_type, body
 
 
@@ -449,6 +457,47 @@ def _sync_fetch_foneday(
     return 200, items, auth_needed, ""
 
 
+def _apply_screen_detail(offer, body, parsed):
+    evidence = screen_detail_quality(body, parsed)
+    if evidence:
+        title = f'{offer["product_title"]} ({evidence})'
+        offer["product_title"] = title
+        offer["quality_tier"], offer["quality_label"] = classify_quality(title, "ecran")
+
+
+async def _check_ambiguous_screens(supplier, parsed, offers, deadline):
+    # Reuse the supplier's request limits. Supplementary lookups must never lose a priced listing.
+    base = urlsplit(supplier["base_url"])
+    pending = {}
+    for offer in offers:
+        if offer["quality_tier"] != "a_verifier":
+            continue
+        url = offer["product_url"]
+        try:
+            target = urlsplit(url or "")
+        except ValueError:
+            continue
+        if (target.scheme == "https" and target.netloc == base.netloc
+                and re.search(r"ecran|display|screen|lcd|oled", unquote(target.path), re.I)):
+            pending.setdefault(url, []).append(offer)
+    cookies = db.get_session_cookie_header(supplier["id"]) if pending else ""
+    for url, group in list(pending.items())[:2]:
+        remaining = min(3.0, deadline - time.perf_counter())
+        if remaining < 0.5:
+            break
+        try:
+            code, _, body = await asyncio.wait_for(
+                asyncio.to_thread(_sync_http_get, url, cookies, remaining), timeout=remaining,
+            )
+            if code == 200 and not detect_login_page(body):
+                for offer in group:
+                    _apply_screen_detail(offer, body, parsed)
+            elif code in (401, 403, 429):
+                break
+        except (SupplierPaused, asyncio.TimeoutError, urllib3.exceptions.HTTPError, OSError):
+            break
+
+
 async def fetch_supplier_offers(
     supplier: dict[str, Any],
     parsed: ParsedQuery,
@@ -456,12 +505,16 @@ async def fetch_supplier_offers(
     timeout_sec: float = 6.0,
     demo_mode: bool = False,
 ) -> SupplierFetchResult:
+    deadline = time.perf_counter() + timeout_sec + 1.5
     with supplier_scope(
         supplier["id"], supplier["base_url"], timeout_sec + 3, supplier.get("session_epoch", 0),
         login_url=supplier.get("login_url", "") if supplier.get("requires_auth") else "",
     ):
         try:
             result = await _fetch_supplier_offers(supplier, parsed, timeout_sec=timeout_sec, demo_mode=demo_mode)
+            if (parsed.part_category == "ecran" and result.source == "live" and result.offers
+                    and supplier["id"] != "tout_pour_phone"):
+                await _check_ambiguous_screens(supplier, parsed, result.offers, deadline)
             if result.source != "live" or (result.status == "ok" and result.offers):
                 return result
             if db.supplier_pause_until(supplier["id"]) <= time.time():
@@ -490,12 +543,15 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
         offers: list[dict[str, Any]] = []
         now = time.time()
         for row in rows:
-            tier, label = classify_quality(row["product_title"], parsed.part_category)
+            title = row["product_title"]
+            if parsed.part_category == "ecran":
+                title = screen_offer_title(title, row.get("product_url"), row.get("sku"))
+            tier, label = classify_quality(title, parsed.part_category)
             offers.append(
                 {
                     "supplier_id": sid,
                     "supplier_name": sname,
-                    "product_title": row["product_title"],
+                    "product_title": title,
                     "product_url": row.get("product_url", ""),
                     "sku": row.get("sku", ""),
                     "price_ht": round(float(row["price_ht"]), 2),
@@ -708,12 +764,15 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
                     price_ht = round(float(info["price_ht"]), 2)
                     if not is_plausible_part_price(price_ht, parsed.part_category):
                         continue
-                    tier, label = classify_quality(prod.title, parsed.part_category)
+                    title = prod.title
+                    if parsed.part_category == "ecran":
+                        title = screen_offer_title(title, prod.url, prod.sku)
+                    tier, label = classify_quality(title, parsed.part_category)
                     offers.append(
                         {
                             "supplier_id": sid,
                             "supplier_name": sname,
-                            "product_title": prod.title,
+                            "product_title": title,
                             "product_url": prod.url,
                             "sku": prod.sku,
                             "price_ht": price_ht,
@@ -724,6 +783,8 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
                             "fetched_at": now,
                         }
                     )
+                    if tier == "a_verifier":
+                        _apply_screen_detail(offers[-1], html_p, parsed)
                 elif info["price_ht"] is not None and not info["is_pro"]:
                     guest_price_count += 1
                 elif detect_login_gate(html_p):
@@ -1236,12 +1297,15 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
     now = time.time()
     offers = []
     for prod, normalized_ht in matches.values():
-        tier, label = classify_quality(prod.title, parsed.part_category)
+        title = prod.title
+        if parsed.part_category == "ecran":
+            title = screen_offer_title(title, prod.url, prod.sku)
+        tier, label = classify_quality(title, parsed.part_category)
         offers.append(
             {
                 "supplier_id": sid,
                 "supplier_name": sname,
-                "product_title": prod.title,
+                "product_title": title,
                 "product_url": prod.url,
                 "sku": prod.sku,
                 "price_ht": normalized_ht,

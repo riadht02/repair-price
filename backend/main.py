@@ -23,14 +23,13 @@ from backend import db
 logger = logging.getLogger("station_m.api")
 from backend.classifier import PART_LABELS_FR, QUALITY_META, parse_query
 from backend.ipad import IPADS, IPAD_DISPLAY_PARTS
-from backend.pricing import aggregate_tiers, calculate_customer_price
-from backend.search_engine import record_session_issue, resolve_demo_mode, stream_search_events
+from backend.pricing import calculate_customer_price
+from backend.search_engine import search_events, stream_search_events
 from backend.suppliers.auth import (
     launch_chrome_login,
     onboard_session,
     verify_supplier_session,
 )
-from backend.suppliers.connector import fetch_supplier_offers
 from backend.suppliers.parsers import parse_euro_price
 from backend.suppliers.recovery import maintain_sessions
 
@@ -175,49 +174,24 @@ async def api_search_stream(
 async def api_search_snapshot(
     q: str = Query(..., min_length=2),
     mode: str = Query("auto"),
+    refresh: bool = False,
 ) -> dict[str, Any]:
-    """Non-streaming JSON endpoint (useful for tests or quick API integrations)."""
-    parsed = parse_query(q)
-    settings = db.get_settings()
-    tva_rate = float(settings.get("tva_rate", "20"))
-    timeout_sec = float(settings.get("supplier_timeout_sec", "6"))
-    rules = db.list_pricing_rules()
-    active_suppliers = [s for s in db.list_suppliers() if s["enabled"] and not parsed.query_issue]
-    use_demo = resolve_demo_mode(mode, active_suppliers, settings.get("demo_mode", "auto"))
-
-    results = await asyncio.gather(
-        *[
-            fetch_supplier_offers(sup, parsed, timeout_sec=timeout_sec, demo_mode=use_demo)
-            for sup in active_suppliers
-        ]
-    )
-    all_offers: list[dict[str, Any]] = []
-    statuses = []
-    for supplier, r in zip(active_suppliers, results):
-        if not use_demo:
-            record_session_issue(supplier, r)
-        statuses.append(
-            {
-                "supplier_id": r.supplier_id,
-                "supplier_name": r.supplier_name,
-                "status": r.status,
-                "message": r.message,
-                "latency_ms": r.latency_ms,
-                "offers_count": len(r.offers),
-            }
-        )
-        all_offers.extend(r.offers)
-
-    tiers = aggregate_tiers(all_offers, parsed.part_category, rules, tva_rate=tva_rate)
-    return {
-        "query": parsed.raw_query,
-        "part_category": parsed.part_category,
-        "device_model": parsed.device_model,
-        "query_issue": parsed.query_issue,
-        "mode": "demo" if use_demo else "live",
-        "suppliers": statuses,
-        "tiers": tiers,
-    }
+    """Use the same cache, workers and pricing rules as the streaming search."""
+    result = {}
+    statuses = {}
+    async for event, data in search_events(q, force_refresh=refresh, mode=mode, snapshot=True):
+        if event == "init":
+            result = {k: data[k] for k in ("part_category", "device_model", "query_issue", "mode")}
+            result["query"] = data["raw_query"]
+            order = [sup["id"] for sup in data["suppliers"]]
+        elif event == "supplier_update":
+            status = {k: data[k] for k in ("supplier_id", "supplier_name", "status", "message", "latency_ms", "from_cache")}
+            status["offers_count"] = data["offers_added"]
+            statuses[data["supplier_id"]] = status
+        elif event == "done":
+            result.update(tiers=data["tiers"], from_cache=data.get("from_cache", False),
+                          cached_at=data.get("cached_at"), suppliers=[statuses[sid] for sid in order])
+    return result
 
 
 # ─── Suppliers & B2B Sessions ─────────────────────────────────────────────────
@@ -447,6 +421,9 @@ async def api_get_settings() -> dict[str, str]:
 @app.patch("/api/settings")
 async def api_patch_settings(payload: SettingsPatch) -> dict[str, str]:
     updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+    ttl = updates.get("cache_ttl_hours")
+    if ttl is not None and (not ttl.isdecimal() or len(ttl) > 3 or not 1 <= int(ttl) <= 168):
+        raise HTTPException(status_code=422, detail="Durée du cache attendue entre 1 et 168 heures.")
     return db.update_settings(updates)
 
 
@@ -628,50 +605,24 @@ async def api_multi_part_stream(
         async def _run_part(cat: str, label: str, query_str: str) -> None:
             async with sem:
                 parsed = parse_query(query_str)
-                last_tiers: list[dict[str, Any]] = []
-                is_fallback = False
-                async for chunk in stream_search_events(
-                    query_str, force_refresh=refresh, mode=mode
-                ):
-                    for block in chunk.split("\n\n"):
-                        if not block.strip():
-                            continue
-                        ev_name = ""
-                        ev_data = ""
-                        for line in block.splitlines():
-                            if line.startswith("event: "):
-                                ev_name = line[7:].strip()
-                            elif line.startswith("data: "):
-                                ev_data = line[6:].strip()
-                        if not ev_data:
-                            continue
-                        try:
-                            data = json.loads(ev_data)
-                        except json.JSONDecodeError:
-                            continue
-                        if ev_name in ("cache_hit", "supplier_update", "done") and isinstance(data.get("tiers"), list):
-                            last_tiers = data["tiers"]
-                            is_fallback = bool(
-                                data.get("fallback_history") or data.get("fallback_from_history")
-                            )
-                            await queue.put(
-                                (
-                                    "part_update",
-                                    {
-                                        "part_category": cat,
-                                        "part_label": label,
-                                        "query": query_str,
-                                        "query_key": parsed.query_key,
-                                        "device_model": parsed.device_model,
-                                        "tiers": last_tiers,
-                                        "completed_suppliers": int(data.get("completed_suppliers", 0)),
-                                        "total_suppliers": int(data.get("total_suppliers", 0)),
-                                        "from_cache": ev_name == "cache_hit",
-                                        "fallback_from_history": is_fallback,
-                                        "done": ev_name == "done",
-                                    },
-                                )
-                            )
+                async for event, data in search_events(query_str, force_refresh=refresh, mode=mode):
+                    if event not in ("cache_hit", "supplier_update", "done") or "tiers" not in data:
+                        continue
+                    await queue.put(("part_update", {
+                        "part_category": cat,
+                        "part_label": label,
+                        "query": query_str,
+                        "query_key": parsed.query_key,
+                        "device_model": parsed.device_model,
+                        "tiers": data["tiers"],
+                        "completed_suppliers": data.get("completed_suppliers", 0),
+                        "total_suppliers": data.get("total_suppliers", 0),
+                        "from_cache": data.get("from_cache", False),
+                        "cached_at": data.get("cached_at"),
+                        "mode": data.get("mode"),
+                        "fallback_from_history": bool(data.get("fallback_history")),
+                        "done": event == "done",
+                    }))
 
         tasks = [asyncio.create_task(_run_part(c, l, q)) for c, l, q in parts_spec]
 

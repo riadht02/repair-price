@@ -163,6 +163,7 @@ def aggregate_tiers(
         classify_part_brand,
         extract_part_metadata,
         extract_part_specs,
+        has_compatible_frame,
         is_plausible_part_price,
     )
 
@@ -178,6 +179,8 @@ def aggregate_tiers(
             str(offer.get("product_url") or ""),
         )
         p_specs = extract_part_specs(title_str)
+        if part_category == "ecran" and offer["quality_tier"] == "original" and has_compatible_frame(title_str):
+            brand_label, brand_known = "Dalle d’origine", True
         offer = {
             **offer,
             "part_brand": brand_label,
@@ -230,6 +233,16 @@ def aggregate_tiers(
             warranty_reserve_pct=warranty_reserve_pct,
         )
         meta = get_quality_meta(part_category, tier_key)
+        if part_category == "ecran" and tier_key == "original" and any(
+            has_compatible_frame(o["product_title"]) for o in sorted_offers
+        ):
+            meta = {
+                **meta,
+                "label": "Écran avec dalle d’origine neuve",
+                "short": "Dalle d’origine neuve",
+                "badge": "Dalle d’origine",
+                "description": "Dalle d’origine neuve. Certaines offres incluent un châssis compatible.",
+            }
         in_stock_count = sum(1 for o in sorted_offers if o.get("in_stock", True))
 
         # Build deduplicated brand summary for quick display directly on the tier card

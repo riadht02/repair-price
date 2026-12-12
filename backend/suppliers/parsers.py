@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+from backend.classifier import ParsedQuery, normalize_text, title_matches_query
+
 
 @dataclass
 class RawProduct:
@@ -79,6 +81,34 @@ def strip_tags(fragment: str) -> str:
     text = re.sub(r"<[^>]+>", " ", fragment)
     text = html.unescape(text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def screen_detail_quality(body: str, query: ParsedQuery) -> str:
+    """Use labelled characteristics of the requested screen, never recommendations or marketing copy."""
+    content = _LOGIN_LAYOUT.sub(" ", body)
+    heading = re.search(r"<h1\b[^>]*>(.*?)</h1>", content, re.I | re.S)
+    if not heading or not title_matches_query(strip_tags(heading[1]), query):
+        return ""
+    details = re.split(
+        r"""<(?:section|div|ul|aside)\b[^>]*\b(?:class|id)=["'][^"']*\b(?:related|upsell|crosssell|"""
+        r"""accessories|product-miniature|product-item|recommendations)\b""",
+        content[heading.end():], maxsplit=1, flags=re.I,
+    )[0]
+    text = normalize_text(strip_tags(details)[:3500])
+    origin = re.search(r"\b(?:type|qualite|gamme|fabrication) (?:origine|originale?|service pack)\b", text)
+    if re.search(r"\b(?:etat|qualite|gamme|piece d origine) (?:origine |originale? )?(?:reconditionne\w*|refurbished|pulled|relife)\b", text):
+        return "Original reconditionné"
+    if origin and re.search(r"\b(?:etat|piece d origine) (?:neuf|neuve)\b", text):
+        return "Origine neuf"
+    if re.search(r"\b(?:qualite|gamme|type) service pack\b", text):
+        return "Service Pack"
+    lcd = re.search(r"\b(?:qualite|technologie|type de dalle|type d ecran) (lcd|incell|in cell|tft|ltps)\b", text)
+    if lcd and not origin:
+        return lcd[1].upper()
+    oled = re.search(r"\b(?:qualite|technologie|type de dalle|type d ecran) ((?:soft |hard )?oled)\b", text)
+    if oled and not origin and ("compatible" in text or oled[1] != "oled"):
+        return oled[1].upper() + " compatible"
+    return ""
 
 
 def _detect_in_stock(block: str) -> bool:
@@ -727,6 +757,18 @@ def parse_foneday_json(
     return out, auth_needed
 
 
+def _magento_badge_markup(block: str) -> str:
+    """Keep the entire card, excluding scripts and any filters following the last item."""
+    markup = _LOGIN_LAYOUT.sub(" ", block)
+    tag = "li" if markup[:3].lower() == "<li" else "div"
+    depth = 0
+    for match in re.finditer(rf"<(/?){tag}\b[^>]*>", markup, re.I):
+        depth += -1 if match[1] else 1
+        if depth == 0:
+            return markup[:match.end()]
+    return markup
+
+
 def parse_magento_html(body: str, base_url: str) -> tuple[list[RawProduct], bool]:
     """Parse Magento 2 search results (Utopya div.product-item, Pieces2Mobile & LCD-Phone li.product-item)."""
     out: list[RawProduct] = []
@@ -766,10 +808,20 @@ def parse_magento_html(body: str, base_url: str) -> tuple[list[RawProduct], bool
 
         # Utopya / Magento cards render brand & quality badges ("Service Pack", "ReLife", "ZY", "JK", "Soft OLED"...)
         # above the image outside <a class="product-item-link">; append missing brand/tech tags cleanly.
-        card_head = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", block[:2600], flags=re.I | re.S)
+        card = _magento_badge_markup(block)
+        # A quality label may be split across nodes or supplied as the alt text of a badge.
+        badge_text = strip_tags(card)
+        badge_attributes = re.findall(
+            r"""\b(?:alt|title|aria-label|data-quality)\s*=\s*["']([^"']*)["']""", card, re.I,
+        )
+        service_pack = r"\bservice[\s-]*pack\b"
+        if not re.search(service_pack, title, re.I) and (
+            re.search(service_pack, badge_text, re.I)
+            or any(re.fullmatch(service_pack, html.unescape(v).strip(), re.I) for v in badge_attributes)
+        ):
+            title += " (Service Pack)"
         title_low = title.lower()
         for badge_kw, badge_tag in (
-            ("service pack", "(Service Pack)"),
             ("relife", "(ReLife)"),
             ("zy", "(ZY)"),
             ("jk", "(JK)"),
@@ -786,7 +838,7 @@ def parse_magento_html(body: str, base_url: str) -> tuple[list[RawProduct], bool
             ("fhd incell", "(FHD Incell)"),
         ):
             if not re.search(rf"\b{re.escape(badge_kw)}\b", title_low):
-                if re.search(rf">\s*{re.escape(badge_kw)}\s*<", card_head, re.IGNORECASE):
+                if re.search(rf">\s*{re.escape(badge_kw)}\s*<", card, re.IGNORECASE):
                     title = f"{title} {badge_tag}"
                     title_low = title.lower()
                     break

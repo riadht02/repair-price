@@ -466,11 +466,13 @@ class TestRepairPriceCore(unittest.TestCase):
             self.assertEqual(final_tiers["oled_compatible"]["client_price_ttc"], 70.0)
             self.assertEqual(final_tiers["original"]["client_price_ttc"], 140.0)
 
-            # Second streaming search must immediately emit a cache_hit before live updates finish
+            # Cached responses still emit one status update per supplier for the UI.
             events2 = read_sse(f"{base}/api/search/stream?q=%C3%A9cran+iphone+14+plus&mode=demo")
             names2 = [e[0] for e in events2]
             self.assertIn("cache_hit", names2)
             self.assertLess(names2.index("cache_hit"), names2.index("supplier_update"))
+            self.assertTrue(events2[-1][1]["from_cache"])
+            self.assertTrue(all(d["from_cache"] for ev, d in events2 if ev == "supplier_update"))
 
             # CSV catalog import + instant catalog lookup
             csv_body = "titre;prix_ht;stock\nEcran Complet iPhone 14 Plus JK Incell;14.00;oui\n"
@@ -1376,6 +1378,65 @@ class TestRepairPriceCore(unittest.TestCase):
         self.assertIn("Service Pack", items[0].title)
         tier, _ = classify_quality(items[0].title, "ecran")
         self.assertEqual(tier, "original")
+
+    def test_utopya_s26_ultra_service_packs_live_and_cached(self) -> None:
+        from unittest.mock import patch
+        from backend import db
+        from backend.classifier import parse_query, title_matches_query
+        from backend.pricing import aggregate_tiers
+        from backend.suppliers import connector
+
+        query = parse_query("écran samsung galaxy s26 ultra")
+        base = "https://www.utopya.fr"
+        products = [
+            ("Ecran complet Galaxy S26 Ultra (S948B) (Sans Châssis)",
+             "/ecran-complet-galaxy-s26-ultra-s948-sans-chassis.html", 147.50),
+            ("Ecran Complet Violet Galaxy S26 Ultra (S948B) (PA)", "/violet.html", 178.90),
+            ("Ecran Complet Noir Galaxy S26 Ultra (S948B) (PA)", "/noir.html", 181.54),
+            ("Ecran Complet Blanc Galaxy S26 Ultra (S948B) (PA)", "/blanc.html", 189.65),
+        ]
+        html = "".join(
+            f'<div class="product-item"><a class="product-item-link" href="{path}">{title}</a>'
+            f'<span data-price-amount="{price}"></span></div>' for title, path, price in products
+        )
+        db.save_session_cookies("utopya", cookie_header="sid=test")
+        with patch.object(connector, "_sync_http_get", return_value=(200, "text/html", html)):
+            live = asyncio.run(connector.fetch_supplier_offers(db.get_supplier("utopya"), query))
+        old = [
+            dict(supplier_name="Utopya", product_title=title, product_url=base + path, price_ht=price,
+                 quality_tier="premier_prix", quality_label="LCD Premier prix")
+            for title, path, price in products
+        ]
+        db.store_supplier_offers(query.query_key, "utopya", old)
+        for offers in (live.offers, db.get_cached_offers(query.query_key)):
+            tiers = aggregate_tiers(offers, "ecran", db.list_pricing_rules())
+            self.assertEqual([(t["quality_tier"], t["offer_count"]) for t in tiers], [("original", 4)])
+            self.assertEqual(tiers[0]["brands"], [{"name": "Service Pack", "known": True, "count": 4}])
+            self.assertEqual(tiers[0]["offers"][0]["part_ref"], "GH82-38875A")
+        self.assertFalse(title_matches_query("Nappe flex carte mère vers écran Samsung Galaxy S26 Ultra", query))
+        self.assertFalse(title_matches_query(products[0][0], parse_query("écran galaxy s26")))
+
+    def test_magento_service_pack_badge_is_scoped_to_its_card(self) -> None:
+        from backend.classifier import classify_quality
+        from backend.suppliers.parsers import parse_magento_html
+
+        html = f"""
+        <div class="product-item"><div>{' ' * 3000}</div>
+          <a class="product-item-link" href="/a">Ecran Galaxy S25</a>
+          <span>Service&nbsp;<b>Pack</b></span>
+        </div>
+        <div class="product-item"><img alt="Service Pack">
+          <a class="product-item-link" href="/b">Ecran Galaxy S25 (Sans Châssis)</a>
+        </div>
+        <div class="product-item">
+          <a class="product-item-link" href="/c">Ecran Galaxy S25 Incell (Sans Châssis)</a>
+          <script>const text = "Service Pack";</script>
+        </div>
+        <div class="filter">Service Pack</div>
+        """
+        products, _ = parse_magento_html(html, "https://www.utopya.fr")
+        self.assertEqual([classify_quality(p.title, "ecran")[0] for p in products],
+                         ["original", "original", "premier_prix"])
 
     def test_enriched_device_specs_and_real_net_margin_alerts(self) -> None:
         import asyncio

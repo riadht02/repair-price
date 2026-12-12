@@ -7,6 +7,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
+from urllib.parse import urlsplit
 
 from backend.ipad import IPAD_DISPLAY_PARTS, IpadModel, identify_ipad, ipad_codes, ipad_title_matches
 
@@ -50,6 +51,13 @@ QUALITY_META: dict[str, dict[str, dict[str, str | int]]] = {
             "badge": "Officiel",
             "description": "Pièce officielle constructeur neuve (Apple / Samsung Service Pack).",
             "rank": 4,
+        },
+        "a_verifier": {
+            "label": "Écran — Qualité à vérifier",
+            "short": "Qualité à vérifier",
+            "badge": "À vérifier",
+            "description": "Vérifiez la technologie et l’état sur la fiche fournisseur avant de proposer ce tarif.",
+            "rank": 5,
         },
     },
     "batterie": {
@@ -528,7 +536,12 @@ def parse_query(raw_query: str) -> ParsedQuery:
     if ipad:
         device_model = f"{ipad.name} {ipad_code}".rstrip()
     model_phrase = phrase or device_model
-    query_key = f"{part_category}:{normalize_text(device_model)}"
+    cache_model = normalize_text(device_model)
+    if cache_model.startswith("galaxy "):
+        cache_model = "samsung " + cache_model
+    elif cache_model.startswith("apple iphone "):
+        cache_model = cache_model.removeprefix("apple ")
+    query_key = f"{part_category}:{cache_model}"
 
     part_search_word = {
         "ecran": "ecran",
@@ -665,6 +678,8 @@ def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
         if not parsed.ipad_model or _ipad_display_part(part_title, parsed.ipad_model) != parsed.part_category:
             return False
     elif parsed.part_category == "ecran":
+        if re.match(r"^(?:nappe|flex cable|cable flex)\b", norm_title):
+            return False
         if not any(
             k in norm_title
             for k in ("ecran", "afficheur", "vitre tactile", "lcd", "oled", "incell", "amoled", "screen", "display", "bloc avant")
@@ -737,6 +752,45 @@ def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
     return _shared_model_list_matches(title, requested)
 
 
+def _samsung_pa(title: str, normalized: str) -> bool:
+    """Samsung Post Assembled screens carry the (PA) suffix at Utopya."""
+    return bool(re.search(r"\(\s*PA\s*\)", title, re.I) and re.search(r"\b(?:galaxy|samsung)\b", normalized))
+
+
+def screen_offer_title(title: str, url: str, sku: str) -> str:
+    """Recover official screen references omitted from listing titles."""
+    try:
+        product = urlsplit(url or "")
+    except ValueError:
+        product = urlsplit("")
+    # Verified manufacturer reference from the product sheet, also for old listings without a SKU.
+    reference = re.fullmatch(r"(GH82-[A-Z0-9]{4,8})(?:-PA)?", str(sku or "").strip(), re.I)
+    if reference and not re.search(
+        r"\b(?:compatible|incell|in cell|tft|ltps|copie|soft oled|hard oled|relife|recond\w*|pulled|refurb\w*)\b",
+        normalize_text(title),
+    ):
+        ref = reference[1].upper()
+    elif (product.hostname in ("www.utopya.fr", "utopya.fr")
+          and product.path == "/ecran-complet-galaxy-s26-ultra-s948-sans-chassis.html"):
+        ref = "GH82-38875A"
+    else:
+        return title
+    if ref not in title.upper():
+        title += f" {ref}"
+    if not re.search(r"\bservice[\s-]*pack\b", title, re.I):
+        title += " (Service Pack)"
+    return title
+
+
+def _panel_description(norm: str) -> str:
+    """Keep 'compatible' on the frame separate from the grade of an explicitly original panel."""
+    if "chassis compatible" in norm and re.search(
+        r"\b(?:original assembled|original assemble|origine neuf|dalle d origine|ecran (?:tactile )?original)\b", norm,
+    ):
+        return re.sub(r"\bchassis compatible\b", "chassis", norm)
+    return norm
+
+
 def classify_quality(title: str, part_category: str) -> tuple[str, str]:
     """Classify a supplier product title into a normalized (quality_tier, quality_label)."""
     t = normalize_text(title)
@@ -755,7 +809,7 @@ def classify_quality(title: str, part_category: str) -> tuple[str, str]:
 
     if part_category == "ecran":
         # 1. Original reconditioned / ReLife / Pulled / Refurb / PIEC (check BEFORE Service Pack!)
-        if any(
+        if re.search(r"\b(?:piec|fog|rnw)\b", t) or any(
             k in t
             for k in (
                 "relife",
@@ -766,8 +820,6 @@ def classify_quality(title: str, part_category: str) -> tuple[str, str]:
                 "demonte",
                 "demonter",
                 "refurb",
-                "piec",
-                "fog",
                 "vitre changee",
             )
         ):
@@ -775,12 +827,13 @@ def classify_quality(title: str, part_category: str) -> tuple[str, str]:
             return tier, str(meta_group[tier]["label"])
 
         # 2. Official Service Pack / Manufacturer Original
-        if any(
+        manufacturer_ref = re.search(r"\bgh82 [a-z0-9]{4,8}\b", t) and not re.search(
+            r"\b(?:compatible|incell|in cell|tft|ltps|copie|soft oled|hard oled)\b", t,
+        )
+        if manufacturer_ref or _samsung_pa(title, t) or re.search(r"\bservice\s*pack\b", t) or any(
             k in t
             for k in (
-                "service pack",
                 "officiel",
-                "gh82",
                 "apple original",
                 "original apple",
                 "samsung original",
@@ -819,7 +872,9 @@ def classify_quality(title: str, part_category: str) -> tuple[str, str]:
             return tier, str(meta_group[tier]["label"])
 
         # 4. Pure "OLED Original" without compatible/soft/hard/format original markers
-        t_clean_orig = t.replace("format original", "").replace("same as original", "").replace("comme original", "")
+        t_clean_orig = _panel_description(
+            t.replace("format original", "").replace("same as original", "").replace("comme original", "")
+        )
         has_compatible_oled_brand = any(
             k in t_clean_orig
             for k in (
@@ -836,6 +891,8 @@ def classify_quality(title: str, part_category: str) -> tuple[str, str]:
                 "prime",
                 "compatible",
                 "aftermarket",
+                "copie",
+                "generique",
             )
         )
         if ("original" in t_clean_orig or "origine" in t_clean_orig) and not has_compatible_oled_brand:
@@ -861,8 +918,8 @@ def classify_quality(title: str, part_category: str) -> tuple[str, str]:
             tier = "oled_compatible"
             return tier, str(meta_group[tier]["label"])
 
-        # 6. Fallback LCD / JK / ZY / Compatible
-        tier = "premier_prix"
+        # OEM, Premium and an unqualified screen title do not establish LCD technology.
+        tier = "premier_prix" if re.search(r"\blcd\b", t) and "oem" not in t else "a_verifier"
         return tier, str(meta_group[tier]["label"])
 
     if part_category == "batterie":
@@ -1152,7 +1209,7 @@ def classify_part_brand(title: str) -> tuple[str, bool]:
             return label, True
 
     # Utopya marks Samsung Service Pack screens with "(PA)" + model code (S926B/S928B/A546B...)
-    if re.search(r"\(\s*PA\s*\)", raw_title) and any(k in norm for k in ("galaxy", "samsung")):
+    if _samsung_pa(raw_title, norm):
         return "Service Pack", True
 
     # Renew / refurbished / pulled originals (including "(Rnw)" on DeshGSM)
@@ -1179,6 +1236,10 @@ def classify_part_brand(title: str) -> tuple[str, bool]:
         return unfamiliar, False
 
     return "Non précisée", False
+
+
+def has_compatible_frame(title: str) -> bool:
+    return "chassis compatible" in normalize_text(title)
 
 
 def extract_part_specs(title: str) -> str:
@@ -1211,7 +1272,9 @@ def extract_part_specs(title: str) -> str:
 
     # 3. Important assembly / IC cues (keep concise: max 3 pills combined)
     if len(specs) < 3:
-        if "avec ic" in norm or "ic removable" in norm or "support ic" in norm:
+        if has_compatible_frame(title):
+            specs.append("Châssis compatible")
+        elif "avec ic" in norm or "ic removable" in norm or "support ic" in norm:
             specs.append("Avec IC")
         elif "sans ic" in norm:
             specs.append("Sans IC")

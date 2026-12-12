@@ -4,11 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Station M — Devis Rapide Réparation</title>
+  <link rel="icon" type="image/svg+xml" sizes="any" href="/static/favicon.svg" />
   <meta name="description" content="Calculateur comptoir Station M — Devis réparation smartphone en temps réel sur vos fournisseurs B2B." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700;800&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=4.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=4.1" />
   <link rel="stylesheet" href="/static/counter.css?v=4.4" />
 </head>
 <body>
@@ -501,7 +502,7 @@
             <input type="number" step="0.5" min="0" max="30" id="settingTva" class="input mono" />
           </div>
           <div class="field">
-            <label for="settingCacheTtl">Durée cache SQLite (heures)</label>
+            <label for="settingCacheTtl">Réutiliser les résultats pendant (heures)</label>
             <input type="number" step="1" min="1" max="168" id="settingCacheTtl" class="input mono" />
           </div>
           <div class="field">
@@ -857,6 +858,6 @@
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
   <script src="/static/models_catalog.js?v=3.13"></script>
-  <script src="/static/app.js?v=4.5"></script>
+  <script src="/static/app.js?v=4.6"></script>
 </body>
 </html>

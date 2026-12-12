@@ -42,8 +42,9 @@ En mode réel, STATION M surveille les comptes activés du classeur. Après un d
 
 ## Fonctionnalités
 - **Saisie assistée en 3 étapes** : 1. Pièce (boutons radio + champ *Autre*) → 2. Marque → 3. Modèle avec auto-complétion instantanée (`↑` `↓` `Entrée`), filtrage strict des variantes et exclusion des accessoires.
-- **Résultats progressifs (SSE)** : affichage instantané depuis le cache SQLite (< 10 ms si déjà consulté), puis mise à jour en direct dès le 1er fournisseur qui répond, avec liens cliquables vers chaque article.
-- **Classement automatique par qualité** : *LCD / Incell Premier prix*, *OLED Compatible*, *Original Reconditionné (ReLife / Pulled)*, *Original / Service Pack*.
+- **Recherche et cache** — STATION M réutilise pendant une heure les réponses de chaque fournisseur pour une même pièce, un même modèle et un même mode. La consultation ne prolonge pas ce délai. La durée est réglable de 1 à 168 heures. Si une réponse manque ou a expiré, seule la source concernée est consultée. Les réponses sans offre sont aussi conservées. Une nouvelle connexion peut lever une erreur de session.
+- **Actualiser** lance une nouvelle recherche en ignorant le cache. Pendant la recherche, le bouton est désactivé. Après une actualisation manuelle, il affiche un décompte de cinq secondes. Les contrôles de session restent indépendants des recherches.
+- **Qualité des écrans** — Les offres LCD / Incell, OLED compatibles, d’origine reconditionnées et d’origine neuves sont séparées. La mention OEM seule ne suffit pas. STATION M vérifie jusqu’à deux fiches ambiguës supplémentaires par fournisseur et par recherche en direct. Les offres sans confirmation figurent dans *Qualité à vérifier*, hors devis et hors historique des prix.
 - **Conversion TTC → HT automatique** : les fournisseurs affichant des prix publics TTC (ex. Pieces2Mobile) sont convertis automatiquement en HT pour une médiane homogène.
 - **Grille HT → TTC éditable** : calibrée par défaut sur `15 € HT → 40 €`, `25 € HT → 70 €`, `100 € HT → 140 €` (TVA 20 %), avec simulateur instantané.
 - **Mode Affichage Client** (touche `C`) : masque les coûts d'achat et marges pour tourner l'écran vers le client.

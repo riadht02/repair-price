@@ -1148,6 +1148,19 @@ body.has-cart-dock .container {
   color: var(--ink-600);
 }
 
+#forceRefreshBtn, #refreshMultiPartBtn, #inspectorRefreshLiveBtn {
+  min-width: 128px;
+  font-variant-numeric: tabular-nums;
+}
+
+#forceRefreshBtn:disabled, #refreshMultiPartBtn:disabled, #inspectorRefreshLiveBtn:disabled {
+  cursor: wait;
+  color: var(--navy-900);
+  background: #edf2fb;
+  border-color: #bacbe7;
+  opacity: 1;
+}
+
 .stream-controls {
   display: flex;
   align-items: center;

@@ -262,10 +262,54 @@ function toggleClientMode(force) {
 
 /* ── Live SSE Search Engine ─────────────────────────────────────────────────── */
 
+const refreshControl = { manual: false, until: 0, timer: null };
+
+function refreshLocked() {
+  return Boolean(state.eventSource || state.multiPartSource || performance.now() < refreshControl.until);
+}
+
+function updateRefreshButtons() {
+  clearTimeout(refreshControl.timer);
+  const busy = Boolean(state.eventSource || state.multiPartSource);
+  const seconds = Math.max(0, Math.ceil((refreshControl.until - performance.now()) / 1000));
+  for (const btn of $$("#forceRefreshBtn, #refreshMultiPartBtn, #inspectorRefreshLiveBtn")) {
+    btn.disabled = busy || seconds > 0;
+    btn.textContent = busy ? "Recherche…" : seconds ? `↻ Actualiser (${seconds} s)` : "↻ Actualiser";
+    btn.title = busy ? "Recherche en cours" : seconds ? `Nouvelle recherche possible dans ${seconds} s`
+      : "Relancer la recherche auprès des fournisseurs sans utiliser le cache";
+  }
+  if (seconds) refreshControl.timer = setTimeout(updateRefreshButtons, 100);
+}
+
+function finishRefresh() {
+  if (refreshControl.manual) refreshControl.until = performance.now() + 5000;
+  refreshControl.manual = false;
+  updateRefreshButtons();
+}
+
+function searchOrigin(data) {
+  if (data.fallback_history || data.fallback_from_history) return "Historique local";
+  if (data.from_cache) return data.mode === "demo" ? "Cache démo" : "Cache";
+  const fresh = data.mode === "demo" ? "Démo" : "Recherche en direct";
+  return data.cached_at ? `Cache + ${fresh.toLowerCase()}` : fresh;
+}
+
+function showSearchOrigin(data) {
+  const pill = $("#streamCachePill");
+  const time = data.cached_at && !data.fallback_history
+    ? new Date(data.cached_at * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })
+    : "";
+  pill.style.display = "inline-flex";
+  pill.className = `pill tech-only ${data.cached_at || data.fallback_history ? "pill-amber" : "pill-accent"}`;
+  pill.textContent = searchOrigin(data) + (time ? ` · ${time}` : "");
+  pill.title = time ? `Plus ancien résultat en cache du ${formatDateFr(data.cached_at)}` : "";
+}
+
 function closeActiveStream() {
   if (state.eventSource) {
     state.eventSource.close();
     state.eventSource = null;
+    finishRefresh();
   }
 }
 
@@ -273,6 +317,7 @@ function closeMultiPartStream() {
   if (state.multiPartSource) {
     state.multiPartSource.close();
     state.multiPartSource = null;
+    finishRefresh();
   }
 }
 
@@ -306,7 +351,10 @@ function renderIpadDisplayOptions(data) {
 }
 
 function startSearch(query, { forceRefresh = false } = {}) {
+  if (forceRefresh && refreshLocked()) return;
   const trimmed = (query || "").trim();
+  const mode = $("#modeSelect").value || "auto";
+  if (state.eventSource && state.currentQuery === trimmed && state.requestMode === mode) return;
   if (trimmed.length < 2) {
     toast("Saisissez au moins un modèle et une pièce (ex. écran iphone 14 plus)", "err");
     return;
@@ -348,7 +396,7 @@ function startSearch(query, { forceRefresh = false } = {}) {
   setSessionsDrawerOpen(false);
   setSupplierPillsOpen(false);
 
-  const mode = $("#modeSelect").value || "auto";
+  state.requestMode = mode;
   const url = `/api/search/stream?q=${encodeURIComponent(trimmed)}&refresh=${forceRefresh ? "1" : "0"}&mode=${encodeURIComponent(mode)}`;
 
   $("#streamBar").style.display = "block";
@@ -375,6 +423,8 @@ function startSearch(query, { forceRefresh = false } = {}) {
 
   const es = new EventSource(url);
   state.eventSource = es;
+  refreshControl.manual = forceRefresh;
+  updateRefreshButtons();
 
   es.addEventListener("init", (ev) => {
     const data = JSON.parse(ev.data);
@@ -411,8 +461,7 @@ function startSearch(query, { forceRefresh = false } = {}) {
 
   es.addEventListener("cache_hit", (ev) => {
     const data = JSON.parse(ev.data);
-    $("#streamCachePill").style.display = "inline-flex";
-    $("#streamCachePill").textContent = `Cache (${relativeTimeFr(data.cached_at)}) · actualisation live…`;
+    showSearchOrigin(data);
     if (data.tiers && data.tiers.length > 0) {
       renderTiers(data.tiers, { fromCache: true });
     }
@@ -420,6 +469,7 @@ function startSearch(query, { forceRefresh = false } = {}) {
 
   es.addEventListener("supplier_update", (ev) => {
     const data = JSON.parse(ev.data);
+    if ($("#streamCachePill").style.display === "none") showSearchOrigin({ mode: state.currentMode });
     const pct = Math.round((data.completed_suppliers / Math.max(1, data.total_suppliers)) * 100);
     $("#streamProgressFill").style.width = `${pct}%`;
 
@@ -428,7 +478,7 @@ function startSearch(query, { forceRefresh = false } = {}) {
       pill.dataset.status = data.status;
       const stateEl = pill.querySelector(".sup-pill-state");
       if (data.status === "ok") {
-        stateEl.textContent = `${data.offers_added} offre${data.offers_added > 1 ? "s" : ""} · ${data.latency_ms} ms`;
+        stateEl.textContent = `${data.offers_added} offre${data.offers_added > 1 ? "s" : ""}`;
       } else if (data.status === "blocked") {
         stateEl.textContent = "En pause";
       } else if (data.status === "auth_required") {
@@ -441,10 +491,11 @@ function startSearch(query, { forceRefresh = false } = {}) {
       } else if (data.status === "timeout") {
         stateEl.textContent = "Timeout";
       } else if (data.status === "empty") {
-        stateEl.textContent = `0 offre · ${data.latency_ms} ms`;
+        stateEl.textContent = "0 offre";
       } else {
         stateEl.textContent = "Erreur";
       }
+      stateEl.textContent += data.from_cache ? " · cache" : data.source === "catalog" ? " · CSV" : ` · ${data.latency_ms} ms`;
       pill.title = data.message || "";
     }
 
@@ -495,9 +546,7 @@ function startSearch(query, { forceRefresh = false } = {}) {
       $("#streamStatusPill").textContent = `Terminé · Aucune offre tarifée (${data.elapsed_ms} ms)`;
     }
 
-    if ($("#streamCachePill").style.display !== "none") {
-      $("#streamCachePill").textContent = "Cache mis à jour";
-    }
+    showSearchOrigin(data);
 
     if (isFallback) {
       const fb = $("#fallbackHistoryBanner");
@@ -647,7 +696,9 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
 
   // KPI strip for selected tier (or summary across all tiers)
   let metricsHtml = "";
-  if (activeTier) {
+  if (activeTier?.quality_tier === "a_verifier") {
+    metricsHtml = '<span class="pill pill-amber">Qualité non confirmée · hors devis</span>';
+  } else if (activeTier) {
     const rangeTxt =
       activeTier.min_supplier_ht === activeTier.max_supplier_ht
         ? fmtEurExact(activeTier.min_supplier_ht)
@@ -707,11 +758,12 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
   });
 
   // Lowest in-stock price for "Meilleur prix" highlight
-  const inStockPrices = rawOffers.filter((o) => o.in_stock).map((o) => Number(o.price_ht || Infinity));
+  const verifiedOffers = rawOffers.filter(canQuote);
+  const inStockPrices = verifiedOffers.filter((o) => o.in_stock).map((o) => Number(o.price_ht || Infinity));
   const bestInStockHt = inStockPrices.length
     ? Math.min(...inStockPrices)
-    : rawOffers.length
-    ? Math.min(...rawOffers.map((o) => Number(o.price_ht || Infinity)))
+    : verifiedOffers.length
+    ? Math.min(...verifiedOffers.map((o) => Number(o.price_ht || Infinity)))
     : Infinity;
 
   const isFallbackTier = Boolean(fromHistoryFallback || (activeTier && activeTier.is_history_fallback));
@@ -739,8 +791,8 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
       .map((o) => {
         const href = getOfferUrl(o);
         const priceHt = Number(o.price_ht || 0);
-        const isBest = Math.abs(priceHt - bestInStockHt) < 0.005 && (o.in_stock || inStockPrices.length === 0);
-        const medianHt = Number(o._tierMedianHt || 0);
+        const isBest = canQuote(o) && Math.abs(priceHt - bestInStockHt) < 0.005 && (o.in_stock || inStockPrices.length === 0);
+        const medianHt = canQuote(o) ? Number(o._tierMedianHt || 0) : 0;
         const deltaHt = medianHt > 0 ? priceHt - medianHt : 0;
         let deltaHtml = "";
         if (medianHt > 0) {
@@ -774,6 +826,7 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
                 <span class="sup-name-line">
                   <span class="stock-dot ${o.in_stock ? "in" : "out"}"></span>
                   <span>${esc(o.supplier_name)}</span>
+                  ${o.from_cache ? '<span class="pill pill-amber">Cache</span>' : ""}
                 </span>
                 <span class="stock-pill ${o.in_stock ? "in" : "out"}">${o.in_stock ? "En stock" : "Rupture"}</span>
               </div>
@@ -880,6 +933,7 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
   mount.querySelector("#inspectorRefreshLiveBtn")?.addEventListener("click", () => {
     if (state.currentQuery) startSearch(state.currentQuery, { forceRefresh: true });
   });
+  if (mount.querySelector("#inspectorRefreshLiveBtn")) updateRefreshButtons();
   mount.querySelectorAll("tbody tr[data-offer-href]").forEach((row) => {
     row.addEventListener("click", (e) => {
       if (e.target.closest("a, button")) return;
@@ -928,10 +982,14 @@ function overrideTierPrice(qualityTier, newPriceTtc) {
   renderPrintQuoteSheet();
 }
 
+function canQuote(item) {
+  return item.quality_tier !== "a_verifier";
+}
+
 function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } = {}) {
   state.currentTiers = tiers;
   state.fromHistoryFallback = Boolean(fromHistoryFallback);
-  $("#copyQuoteBtn").disabled = tiers.length === 0;
+  $("#copyQuoteBtn").disabled = !tiers.some(canQuote);
 
   if (tiers.length > 0 && !state.inspectorShowAll) {
     const stillValid = tiers.some((t) => t.quality_tier === state.selectedTierKey);
@@ -944,6 +1002,14 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
     <div class="tiers-grid ${countCls}">
       ${tiers
         .map((tier, idx) => {
+          if (!canQuote(tier)) {
+            const active = !state.inspectorShowAll && tier.quality_tier === state.selectedTierKey;
+            return `<article class="tier-card tech-only ${active ? "is-selected" : ""}" data-select-tier="a_verifier">
+              <h2 class="tier-title">${esc(tier.short_label)}</h2>
+              <p>${esc(tier.description)}</p>
+              <div><span class="pill pill-amber">Hors devis</span> · Voir les offres (${tier.offer_count}) →</div>
+            </article>`;
+          }
           if (tier._auto_client_price_ttc === undefined) {
             tier._auto_client_price_ttc = Number(tier.client_price_ttc || 0);
           }
@@ -1145,12 +1211,13 @@ function buildWarrantyNoticeText(items = []) {
 }
 
 function copyCustomerQuote() {
-  if (!state.currentTiers.length) return;
+  const quotable = state.currentTiers.filter(canQuote);
+  if (!quotable.length) return;
   const shop = state.settings.shop_name || "STATION M";
   const lines = [
     `${shop} — Devis réparation (${state.currentPartLabel} ${state.currentDeviceModel.toUpperCase()}) :`,
     "",
-    ...state.currentTiers.map(
+    ...quotable.map(
       (t) => `• ${t.short_label} : ${fmtEur(t.client_price_ttc)} TTC (pose comprise)`
     ),
     "",
@@ -1218,7 +1285,7 @@ function pulseRepairCartDock() {
 
 function addTierToCart(qualityTier) {
   const tier = state.currentTiers.find((t) => t.quality_tier === qualityTier);
-  if (!tier) return;
+  if (!tier || !canQuote(tier)) return;
 
   const qKey = state.currentQueryKey || `${state.currentPartLabel}:${state.currentDeviceModel}`;
   const item = {
@@ -1402,7 +1469,7 @@ function updateCartTotalsAndDock() {
   const hasItems = state.cart.length > 0;
   if ($("#copyCartQuoteBtn")) $("#copyCartQuoteBtn").disabled = !hasItems;
   if ($("#whatsappCartBtn")) $("#whatsappCartBtn").disabled = !hasItems;
-  if ($("#printCartBtn")) $("#printCartBtn").disabled = !hasItems && !state.currentTiers.length;
+  if ($("#printCartBtn")) $("#printCartBtn").disabled = !hasItems && !state.currentTiers.some(canQuote);
 
   renderPrintQuoteSheet();
 }
@@ -1607,7 +1674,8 @@ function renderPrintQuoteSheet() {
   if (!sheet) return;
 
   const hasCart = state.cart.length > 0;
-  const hasTiers = !hasCart && state.currentTiers.length > 0;
+  const quotable = state.currentTiers.filter(canQuote);
+  const hasTiers = !hasCart && quotable.length > 0;
   if (!hasCart && !hasTiers) {
     sheet.innerHTML = "";
     return;
@@ -1674,9 +1742,9 @@ function renderPrintQuoteSheet() {
   } else {
     modelsText = String(state.currentDeviceModel || "Smartphone").toUpperCase();
     interventionSub = `${state.currentPartLabel || "Réparation"} · Comparatif gammes (pose comprise)`;
-    const minTtc = Math.min(...state.currentTiers.map((t) => Number(t.client_price_ttc || 0)));
+    const minTtc = Math.min(...quotable.map((t) => Number(t.client_price_ttc || 0)));
 
-    rowsHtml = state.currentTiers
+    rowsHtml = quotable
       .map((t) => {
         const orig = isOriginalQualityTier(t);
         const wBadge = orig
@@ -1796,7 +1864,7 @@ function renderPrintQuoteSheet() {
 }
 
 function printCartQuote() {
-  if (!state.cart.length && !state.currentTiers.length) return;
+  if (!state.cart.length && !state.currentTiers.some(canQuote)) return;
   renderPrintQuoteSheet();
   window.print();
 }
@@ -2765,7 +2833,7 @@ async function loadSettings() {
     $("#shopNameHeader").textContent = state.settings.shop_name || "STATION M";
     $("#settingShopName").value = state.settings.shop_name || "STATION M";
     $("#settingTva").value = state.settings.tva_rate || "20";
-    $("#settingCacheTtl").value = state.settings.cache_ttl_hours || "24";
+    $("#settingCacheTtl").value = state.settings.cache_ttl_hours || "1";
     $("#settingTimeout").value = state.settings.supplier_timeout_sec || "6";
     if ($("#settingShippingHt")) $("#settingShippingHt").value = state.settings.shipping_fee_ht ?? "5.0";
     if ($("#settingWarrantyPct")) $("#settingWarrantyPct").value = state.settings.warranty_reserve_pct ?? "5";
@@ -3302,7 +3370,7 @@ function wireEvents() {
         method: "PATCH",
         body: JSON.stringify({ demo_mode: $("#modeSelect").value }),
       });
-      if (state.currentQuery) startSearch(state.currentQuery, { forceRefresh: true });
+      if (state.currentQuery) startSearch(state.currentQuery);
     } catch (err) {
       toast(err.message, "err");
     }
@@ -3838,7 +3906,7 @@ function wireEvents() {
       e.preventDefault();
       toggleClientMode();
     } else if (
-      ["1", "2", "3", "4"].includes(e.key) &&
+      ["1", "2", "3", "4", "5"].includes(e.key) &&
       state.activeTab === "search" &&
       !document.body.classList.contains("client-mode") &&
       state.currentTiers.length > 0
@@ -4331,6 +4399,7 @@ function renderMultiPartGrid() {
       } else {
         bodyHtml = `<div class="mp-tiers-list">${tiers
           .map((t) => {
+            if (!canQuote(t)) return '<div class="mp-tier-row tech-only">Qualité à vérifier · hors devis</div>';
             const isRec = t.badge === "Recommandé";
             const badgeCls =
               t.badge === "Recommandé"
@@ -4378,6 +4447,7 @@ function renderMultiPartGrid() {
           <div class="mp-card-head">
             <span class="mp-card-title">${esc(title)}</span>
             <div style="display:flex; align-items:center; gap:6px;">
+              ${isDone ? `<span class="pill pill-neutral tech-only">${esc(searchOrigin(p))}</span>` : ""}
               ${statusBadge}
               ${detailBtn}
             </div>
@@ -4409,6 +4479,7 @@ function renderMultiPartGrid() {
 }
 
 function startMultiPartQuote(modelName, brandHint = "", forceRefresh = false) {
+  if (forceRefresh && refreshLocked()) return;
   const clean = (modelName || "").trim();
   if (clean.length < 2) return;
 
@@ -4448,6 +4519,8 @@ function startMultiPartQuote(modelName, brandHint = "", forceRefresh = false) {
   const url = `/api/search/multi-part/stream?model=${encodeURIComponent(clean)}&mode=${encodeURIComponent(modeParam)}&refresh=${forceRefresh ? "true" : "false"}`;
   const es = new EventSource(url);
   state.multiPartSource = es;
+  refreshControl.manual = forceRefresh;
+  updateRefreshButtons();
 
   es.addEventListener("multi_meta", (ev) => {
     const data = JSON.parse(ev.data);
@@ -4477,7 +4550,9 @@ function startMultiPartQuote(modelName, brandHint = "", forceRefresh = false) {
 
   es.addEventListener("multi_done", () => {
     const parts = Object.keys(state.multiPartData).length;
-    $("#multiPartStatusPill").textContent = parts ? `${parts}/${parts} pièces prêtes` : "Recherche à préciser";
+    const origins = new Set(Object.values(state.multiPartData).map(searchOrigin));
+    const origin = origins.size === 1 ? [...origins][0] : "Sources mixtes";
+    $("#multiPartStatusPill").textContent = parts ? `${parts}/${parts} pièces prêtes · ${origin}` : "Recherche à préciser";
     $("#multiPartStatusPill").className = parts ? "pill pill-green" : "pill pill-amber";
     closeMultiPartStream();
     loadSuppliers();
