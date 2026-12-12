@@ -649,7 +649,16 @@ def init_db(db_path: Path | None = None) -> None:
         )
 
         # Safe incremental column migration for existing shop SQLite databases
-        if "quality_badge" not in {r[1] for r in conn.execute("PRAGMA table_info(price_cache)")}:
+        history_columns = {r[1] for r in conn.execute("PRAGMA table_info(price_history)")}
+        for name in ("median_ttc", "min_ttc", "max_ttc"):
+            if name not in history_columns:
+                conn.execute(f"ALTER TABLE price_history ADD COLUMN {name} REAL")
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(price_cache)")}
+        if "price_ttc" not in columns:
+            conn.execute("ALTER TABLE price_cache ADD COLUMN price_ttc REAL")
+        if "matched_ref" not in columns:
+            conn.execute("ALTER TABLE price_cache ADD COLUMN matched_ref TEXT")
+        if "quality_badge" not in columns:
             conn.execute("ALTER TABLE price_cache ADD COLUMN quality_badge TEXT NOT NULL DEFAULT ''")
         cols = {r[1] for r in conn.execute("PRAGMA table_info(suppliers)").fetchall()}
         if "pause_until" not in cols:
@@ -1342,7 +1351,11 @@ def get_cached_misses(query_key: str, ttl_hours: float, demo: bool) -> list[dict
                WHERE query_key=? AND demo=? AND checked_at > ?""",
             (query_key, demo, time.time() - ttl_hours * 3600),
         )
-        return [dict(row) for row in rows]
+        # Never extend a missed search on a cache hit. Supplier pauses are
+        # enforced separately by the connector even after a technical error expires.
+        now = time.time()
+        return [dict(row) for row in rows
+                if now - row["checked_at"] < (900 if row["status"] == "empty" else 120)]
 
 
 def apply_product_quality(offers, category, conn=None, *, fresh_listing=False):
@@ -1482,8 +1495,8 @@ def store_supplier_offers(
                 """
                 INSERT INTO price_cache
                     (query_key, supplier_id, supplier_name, product_title, product_url,
-                     sku, price_ht, in_stock, quality_tier, quality_label, raw_source, fetched_at, quality_badge)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     sku, price_ht, in_stock, quality_tier, quality_label, raw_source, fetched_at, quality_badge, price_ttc, matched_ref)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     query_key,
@@ -1499,6 +1512,8 @@ def store_supplier_offers(
                     o.get("raw_source", "live"),
                     float(o.get("fetched_at", now)),
                     o.get("quality_badge", ""),
+                    o.get("price_ttc"),
+                    o.get("matched_ref"),
                 ),
             )
 
@@ -1750,18 +1765,23 @@ def record_price_history(
         for t in tiers:
             best_sup = ""
             offers = t.get("offers") or []
-            if offers and isinstance(offers[0], dict):
-                best_sup = str(offers[0].get("supplier_name") or "")
+            if t.get("unavailable"):
+                continue
+            best = next((o for o in offers if isinstance(o, dict) and o.get("in_stock", True)), {})
+            best_sup = str(best.get("supplier_name") or "")
             conn.execute(
                 """
                 INSERT INTO price_history (
                     query_key, part_category, device_model, quality_tier, quality_label,
                     recorded_day, recorded_at, median_ht, min_ht, max_ht,
-                    client_price_ttc, supplier_count, offer_count, best_supplier
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    client_price_ttc, supplier_count, offer_count, best_supplier, median_ttc, min_ttc, max_ttc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(query_key, quality_tier, recorded_day) DO UPDATE SET
                     quality_label = excluded.quality_label,
                     recorded_at = excluded.recorded_at,
+                    median_ttc = excluded.median_ttc,
+                    min_ttc = excluded.min_ttc,
+                    max_ttc = excluded.max_ttc,
                     median_ht = excluded.median_ht,
                     min_ht = excluded.min_ht,
                     max_ht = excluded.max_ht,
@@ -1785,6 +1805,7 @@ def record_price_history(
                     int(t.get("supplier_count") or 1),
                     int(t.get("offer_count") or 1),
                     best_sup,
+                    t.get("median_supplier_ttc"), t.get("min_supplier_ttc"), t.get("max_supplier_ttc"),
                 ),
             )
             saved += 1
@@ -1821,6 +1842,8 @@ def get_price_history(
             (*keys, cutoff_day),
         ).fetchall()
 
+    from backend.pricing import purchase_ttc
+    rate = float(get_settings(db_path)["tva_rate"])
     grouped: dict[str, list[dict[str, Any]]] = {}
     labels: dict[str, str] = {}
     for r in rows:
@@ -1830,6 +1853,9 @@ def get_price_history(
             {
                 "day": r["recorded_day"],
                 "recorded_at": float(r["recorded_at"]),
+                "median_ttc": r["median_ttc"] or purchase_ttc(r["median_ht"], rate),
+                "min_ttc": r["min_ttc"] or purchase_ttc(r["min_ht"], rate),
+                "max_ttc": r["max_ttc"] or purchase_ttc(r["max_ht"], rate),
                 "median_ht": float(r["median_ht"]),
                 "min_ht": float(r["min_ht"]),
                 "max_ht": float(r["max_ht"]),
@@ -1842,6 +1868,8 @@ def get_price_history(
 
     series: list[dict[str, Any]] = []
     for tier, pts in grouped.items():
+        first_ttc, latest_ttc = pts[0]["median_ttc"], pts[-1]["median_ttc"]
+        delta_ttc = round(latest_ttc - first_ttc, 2)
         first_ht = pts[0]["median_ht"]
         latest_ht = pts[-1]["median_ht"]
         delta_ht = round(latest_ht - first_ht, 2)
@@ -1857,6 +1885,9 @@ def get_price_history(
                 "quality_tier": tier,
                 "label": labels.get(tier, tier),
                 "points": pts,
+                "latest_ttc": latest_ttc,
+                "delta_ttc": delta_ttc,
+                "delta_ttc_pct": round(delta_ttc / first_ttc * 100, 1) if first_ttc else 0,
                 "first_ht": first_ht,
                 "latest_ht": latest_ht,
                 "delta_ht": delta_ht,
@@ -1893,7 +1924,7 @@ def get_price_trends_30d(
     with get_conn(db_path) as conn:
         rows = conn.execute(
             f"""
-            SELECT quality_tier, recorded_day, median_ht
+            SELECT quality_tier, recorded_day, median_ht, median_ttc
             FROM price_history
             WHERE query_key IN ({placeholders})
               AND recorded_day >= ?
@@ -1909,6 +1940,7 @@ def get_price_trends_30d(
         if tier not in baselines:
             baselines[tier] = {
                 "baseline_ht": float(r["median_ht"]),
+                "baseline_ttc": r["median_ttc"],
                 "baseline_day": str(r["recorded_day"]),
                 "days": days,
             }

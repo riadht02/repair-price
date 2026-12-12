@@ -7,10 +7,11 @@ import json
 import logging
 import time
 from contextlib import aclosing
+from dataclasses import replace
 from typing import Any, AsyncIterator
 
 from backend import db
-from backend.classifier import QUALITY_META, is_plausible_part_price, parse_query, title_matches_query
+from backend.classifier import QUALITY_META, is_plausible_part_price, manufacturer_refs, parse_query, title_matches_query
 from backend.pricing import aggregate_tiers, finalize_tiers
 from backend.suppliers.connector import SupplierFetchResult, fetch_supplier_offers
 
@@ -52,7 +53,8 @@ def _cached_results(parsed, suppliers, use_demo, ttl_hours):
             continue
         if not is_plausible_part_price(offer["price_ht"], parsed.part_category):
             continue
-        if not title_matches_query(offer["product_title"], parsed):
+        if not title_matches_query(offer["product_title"], parsed,
+                                   matched_ref=offer.get("matched_ref"), sku=offer.get("sku")):
             continue
         if sid not in results:
             results[sid] = SupplierFetchResult(sid, suppliers[sid]["name"], "ok", "Offres en cache", 0, source)
@@ -71,7 +73,44 @@ def _cached_results(parsed, suppliers, use_demo, ttl_hours):
     return results, min(timestamps, default=None)
 
 
-async def _fetch_and_store(sup, parsed, timeout_sec, use_demo):
+class _ReferencePool:
+    """Share only verified manufacturer codes within this model/part search."""
+
+    def __init__(self, pending, cached):
+        self.pending = set(pending)
+        self.ready = asyncio.Event()
+        self.sources = {}
+        self.black = set()
+        for result in cached.values():
+            self.record(result)
+
+    def record(self, result):
+        self.pending.discard(result.supplier_id)
+        for offer in result.offers:
+            if offer.get("quality_tier") != "original" or offer.get("matched_ref"):
+                continue
+            title = offer["product_title"]
+            refs = manufacturer_refs(title, offer.get("sku"))
+            if len(refs) != 1:
+                continue
+            ref, = refs
+            self.sources.setdefault(ref, set()).add(result.supplier_id)
+            if "noir" in title.lower() or "black" in title.lower():
+                self.black.add(ref)
+        if not self.pending:
+            self.ready.set()
+
+    async def best(self, budget):
+        # Wait briefly for slower shops, without extending the supplier deadline.
+        if self.pending and budget > 0:
+            try:
+                await asyncio.wait_for(self.ready.wait(), min(1.5, budget))
+            except asyncio.TimeoutError:
+                pass
+        return min(self.sources, key=lambda r: (-len(self.sources[r]), r not in self.black, r), default=None)
+
+
+async def _fetch_and_store(sup, parsed, timeout_sec, use_demo, refs):
     t_sup = time.perf_counter()
     try:
         res = await asyncio.wait_for(
@@ -101,6 +140,27 @@ async def _fetch_and_store(sup, parsed, timeout_sec, use_demo):
             latency_ms=int((time.perf_counter() - t_sup) * 1000),
             source="live",
         )
+
+    refs.record(res)
+    if (res.status == "empty" and res.source == "live" and not use_demo and not parsed.ipad_model
+            and not sup.get("catalog_count") and sup.get("platform") not in {"foneday", "melectronique"}
+            and parsed.part_category in {"ecran", "batterie", "connecteur", "vitre_arriere", "camera"}):
+        deadline = t_sup + timeout_sec + 1.5
+        ref = await refs.best(deadline - time.perf_counter() - 1)
+        remaining = deadline - time.perf_counter()
+        if ref and remaining >= 1:
+            # One extra search at most, never retry a blocked or failed shop.
+            try:
+                res = await asyncio.wait_for(
+                    fetch_supplier_offers(sup, replace(parsed, lookup_ref=ref),
+                                          timeout_sec=min(timeout_sec, remaining), demo_mode=False),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                res.status, res.message = "timeout", "Délai dépassé pour la référence"
+            except Exception as exc:
+                res.status, res.message = "error", f"Erreur ({type(exc).__name__})"
+            res.latency_ms = int((time.perf_counter() - t_sup) * 1000)
 
     # Never let Demo Mode or empty model searches corrupt real B2B session health!
     if not use_demo and res.source == "live":
@@ -133,14 +193,16 @@ _inflight: dict[tuple, asyncio.Task] = {}
 _refreshes: set[tuple] = set()
 
 
-def _start_fetches(suppliers, parsed, timeout_sec, use_demo, key, refresh):
+def _start_fetches(suppliers, parsed, timeout_sec, use_demo, key, refresh, cached):
+    refs = _ReferencePool([s["id"] for s in suppliers if (*key, s["id"], s["session_epoch"]) not in _inflight],
+                          cached)
     loop = asyncio.get_running_loop()
     tasks = []
     for sup in suppliers:
         worker_key = (*key, sup["id"], sup["session_epoch"])
         task = _inflight.get(worker_key)
         if task is None:
-            task = loop.create_task(_fetch_and_store(sup, parsed, timeout_sec, use_demo))
+            task = loop.create_task(_fetch_and_store(sup, parsed, timeout_sec, use_demo, refs))
             _inflight[worker_key] = task
             task.add_done_callback(lambda _, k=worker_key: _inflight.pop(k, None))
         tasks.append(task)
@@ -222,7 +284,7 @@ async def search_events(raw_query: str, *, force_refresh: bool = False, mode: st
         if snapshot:
             return
         best_client = (
-            min((float(t["client_price_ttc"]) for t in latest_tiers if t["quality_tier"] != "a_verifier"), default=None)
+            min((float(t["client_price_ttc"]) for t in latest_tiers if t["quality_tier"] != "a_verifier" and not t.get("unavailable")), default=None)
         )
         try:
             db.record_search_history(
@@ -279,7 +341,7 @@ async def search_events(raw_query: str, *, force_refresh: bool = False, mode: st
             )
 
         first_result_ms = int((time.perf_counter() - t_start) * 1000) if latest_tiers else None
-        tasks = _start_fetches(pending, parsed, timeout_sec, use_demo, key, refresh)
+        tasks = _start_fetches(pending, parsed, timeout_sec, use_demo, key, refresh, cached)
 
         def supplier_update(res, count, from_cache):
             return {
@@ -321,7 +383,7 @@ async def search_events(raw_query: str, *, force_refresh: bool = False, mode: st
         total_elapsed = int((time.perf_counter() - t_start) * 1000)
 
         # Persist real (non-demo) daily median snapshots into indexed price_history
-        verified = [t for t in latest_tiers if t["quality_tier"] != "a_verifier"]
+        verified = [t for t in latest_tiers if t["quality_tier"] != "a_verifier" and not t.get("unavailable")]
         if not snapshot and not use_demo and verified and pending:
             try:
                 db.record_price_history(
@@ -350,6 +412,7 @@ async def search_events(raw_query: str, *, force_refresh: bool = False, mode: st
                     med_ht = float(s["median_ht"])
                     calc = calculate_customer_price(
                         supplier_ht=med_ht,
+                        supplier_ttc=s.get("median_ttc"),
                         part_category=parsed.part_category,
                         quality_tier=tier_key,
                         rules=rules,
@@ -366,6 +429,9 @@ async def search_events(raw_query: str, *, force_refresh: bool = False, mode: st
                             "badge": meta["badge"],
                             "description": meta["description"],
                             "rank": meta["rank"],
+                            "median_supplier_ttc": calc["cost_ttc"],
+                            "min_supplier_ttc": s.get("min_ttc") or round(float(s["min_ht"]) * (1 + tva_rate / 100), 2),
+                            "max_supplier_ttc": s.get("max_ttc") or round(float(s["max_ht"]) * (1 + tva_rate / 100), 2),
                             "median_supplier_ht": med_ht,
                             "min_supplier_ht": float(s["min_ht"]),
                             "max_supplier_ht": float(s["max_ht"]),

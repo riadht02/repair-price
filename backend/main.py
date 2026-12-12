@@ -122,7 +122,8 @@ class PricingRulePayload(BaseModel):
 
 
 class SimulatePricePayload(BaseModel):
-    supplier_ht: float = Field(gt=0)
+    supplier_ht: float | None = Field(default=None, gt=0)
+    supplier_ttc: float | None = Field(default=None, gt=0)
     part_category: str = "ecran"
     quality_tier: str = "premier_prix"
 
@@ -408,8 +409,11 @@ async def api_simulate_price(payload: SimulatePricePayload) -> dict[str, Any]:
     shipping_fee_ht = float(settings.get("shipping_fee_ht", "5.0") or 0.0)
     warranty_reserve_pct = float(settings.get("warranty_reserve_pct", "5") or 0.0)
     rules = db.list_pricing_rules()
+    if (payload.supplier_ht is None) == (payload.supplier_ttc is None):
+        raise HTTPException(422, "Indiquez un seul prix fournisseur.")
     return calculate_customer_price(
-        supplier_ht=payload.supplier_ht,
+        supplier_ht=payload.supplier_ht or payload.supplier_ttc / (1 + tva_rate / 100),
+        supplier_ttc=payload.supplier_ttc,
         part_category=payload.part_category,
         quality_tier=payload.quality_tier,
         rules=rules,
