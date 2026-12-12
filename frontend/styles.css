@@ -1161,6 +1161,17 @@ body.has-cart-dock .container {
   opacity: 1;
 }
 
+.quote-recommendation {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-left: 3px solid #148064;
+  color: #075741;
+  background: #eaf8f2;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
 .quality-link {
   align-self: flex-start;
   background: none;

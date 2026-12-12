@@ -34,7 +34,7 @@ QUALITY_META: dict[str, dict[str, dict[str, str | int]]] = {
         "oled_compatible": {
             "label": "Écran OLED Compatible (Soft / Hard OLED)",
             "short": "OLED Compatible",
-            "badge": "Recommandé",
+            "badge": "OLED",
             "description": "Qualité proche origine, noirs profonds et finesse d'écran (Soft OLED / KELAI / BOLT / DD).",
             "rank": 2,
         },
@@ -71,7 +71,7 @@ QUALITY_META: dict[str, dict[str, dict[str, str | int]]] = {
         "sans_message": {
             "label": "Batterie Compatible Sans Message / Haute Capacité",
             "short": "Sans Message / +mAh",
-            "badge": "Recommandé",
+            "badge": "Optimisée",
             "description": "Batterie optimisée (ECO Fix / Haute capacité / sans alerte pièce inconnue).",
             "rank": 2,
         },

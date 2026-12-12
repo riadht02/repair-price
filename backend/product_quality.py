@@ -12,6 +12,22 @@ from backend.classifier import (
 
 DETAIL_TTL = 30 * 86400
 REFERENCE_TTL = 90 * 86400
+COMPATIBLE_ENTRY = {
+    "label": "Écran compatible — Premier prix",
+    "short": "Compatible premier prix",
+    "description": "Pièce compatible d’entrée de gamme. La technologie varie selon l’offre.",
+}
+
+
+def third_party_fields(text: str) -> dict[str, str]:
+    """Require labelled statements about the product, not marketing comparisons."""
+    technical = normalize_text(text)
+    facts = {}
+    if re.search(r"\btype (?:piece detachee |ecran )?compatible non oem\b", technical):
+        facts["type"] = "Pièce compatible (non OEM)"
+    if re.search(r"\borigine (?:selection de |issue de |de )?fabricants? tiers\b", technical):
+        facts["origin"] = "Fabricants tiers"
+    return facts
 
 
 def digest(*values) -> str:
@@ -76,6 +92,9 @@ def explain(offer, category, record, now) -> bool:
         record = None
     checked = record["checked_at"] if record else 0
     data = json.loads(record["details"]) if checked and checked > now - DETAIL_TTL else {}
+    # Re-evaluate the description already held in older 30-day records without a new request.
+    if data.get("description"):
+        data.update(third_party_fields(data["description"]))
     reference = record["reference"] if record and record["reference_at"] > now - REFERENCE_TTL else ""
     manual = record["manual_tier"] if record else ""
     grade = data.get("grade")
@@ -133,9 +152,28 @@ def explain(offer, category, record, now) -> bool:
         source, confidence = "Caractéristiques de la fiche", "Élevée"
         reason = ("Le fournisseur indique une pièce d’origine neuve." if grade == "Origine neuf"
                   else f"Indication relevée sur la fiche · {grade}.")
-    elif data.get("quality") == "compatible" and tier == "original":
-        tier, source = unknown, "Caractéristiques de la fiche"
-        reason = "Le fournisseur indique une pièce compatible, sans technologie confirmée."
+    # Compatibility of the part itself is different from "modèle compatible" or
+    # "châssis compatible". A URL slug is never evidence of the selected grade.
+    compatible = data.get("quality") == "compatible" or "type" in data or "origin" in data
+    unspecified_panel = False
+    if compatible and not grade:
+        source, confidence = "Caractéristiques de la fiche", "Élevée"
+        if category == "ecran":
+            oled = (tier == "oled_compatible" or "oled" in data.get("technology", "")
+                    or re.search(r"\b(?:soft oled|hard oled|amoled|oled)\b", norm))
+            if oled:
+                tier = "oled_compatible"
+                reason = "La fiche confirme une pièce compatible et la technologie OLED est indiquée."
+            elif data.get("condition") in {"occasion", "pulled", "refurbished"} or conflict or tier == "original_recond":
+                tier = "a_verifier"
+                reason = "La pièce est compatible mais les indications de gamme se contredisent."
+            else:
+                tier = "premier_prix"
+                unspecified_panel = not data.get("technology")
+                reason = ("La fiche identifie une pièce compatible, non constructeur. "
+                          "Sans mention OLED, elle est classée en premier prix.")
+        elif tier == "original":
+            tier, reason = "compatible", "Le fournisseur indique une pièce compatible."
     if reference_conflict or (data.get("condition") == "occasion" and tier == "original"):
         tier, source = unknown, "Caractéristiques de la fiche"
         reason = ("La référence fabricant ne correspond pas au titre." if reference_conflict else
@@ -149,10 +187,14 @@ def explain(offer, category, record, now) -> bool:
         tier, source, confidence = manual, "Validation du technicien", "Manuelle"
 
     offer["quality_tier"] = tier
-    offer["quality_label"] = get_quality_meta(category, tier)["label"]
+    offer["quality_label"] = (COMPATIBLE_ENTRY["label"] if unspecified_panel and tier == "premier_prix"
+                              else get_quality_meta(category, tier)["label"])
     if reference and not reference_conflict:
         offer["part_ref"] = reference
-    facts = {k: v for k, v in data.items() if k in {"quality", "condition", "technology"}}
+    elif data.get("supplier_ref"):
+        offer["part_ref"] = data["supplier_ref"]
+    facts = {k: v for k, v in data.items()
+             if k in {"quality", "condition", "technology", "type", "origin", "supplier_ref"}}
     if "condition" in facts:
         facts["condition"] = facts["condition"].replace("reconditionne", "reconditionné").replace("demonte", "démonté")
     if "technology" in facts:
@@ -171,5 +213,6 @@ def explain(offer, category, record, now) -> bool:
         "version": digest(listing_signature(offer), record["details"] if record else "", reference, manual),
         "source": source, "confidence": confidence, "reason": reason, "facts": facts,
         "checked_at": checked if data else None, "manual": bool(manual), "automatic": automatic,
+        "unspecified_panel": unspecified_panel,
     }
     return not data and (ambiguous or bool(checked and manual))

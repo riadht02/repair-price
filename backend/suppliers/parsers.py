@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from backend.classifier import ParsedQuery, normalize_text, title_matches_query
+from backend.product_quality import third_party_fields
 
 
 @dataclass
@@ -95,18 +96,28 @@ def product_details(body: str, query: ParsedQuery) -> dict[str, str] | None:
         r"""accessories|product-miniature|product-item|recommendations|reviews(?!-summary|-actions)|similar)\b""",
         content[heading.end():], maxsplit=1, flags=re.I,
     )[0][:100000]
+    # Utopya lists other grades and accessories before the selected product's specifications.
+    # Read its own rows and prose only, not the neighbouring "Refurb" option.
+    spec_rows = re.findall(
+        r"""<div\b[^>]*class=["'][^"']*\buto-pp__specrow\b[^"']*["'][^>]*>\s*"""
+        r"""<dt\b[^>]*>(.*?)</dt>\s*<dd\b[^>]*>(.*?)</dd>""", details, re.I | re.S,
+    )
+    specs = {normalize_text(strip_tags(key)): strip_tags(value) for key, value in spec_rows}
     description = re.search(
+        r"""<(div|section|article|p)\b[^>]*class=["'][^"']*\buto-pp__prose\b[^"']*["'][^>]*>"""
+        r"""(.*?)</\1\s*>""", details, re.I | re.S,
+    ) or re.search(
         r"""<(div|section|article|p)\b[^>]*(?:itemprop|id|class)=["'][^"']*\bdescription\b[^"']*["'][^>]*>"""
         r"""(.*?)</\1\s*>""", details, re.I | re.S,
     )
-    text = strip_tags(details)
+    text = " ".join(f"{key} {value}" for key, value in specs.items()) if specs else strip_tags(details)
     sections = re.split(r"\bdescription(?: du produit)?\b", text, maxsplit=1, flags=re.I)
     before = sections[0]
     desc = strip_tags(description[2]) if description else sections[1] if len(sections) > 1 else ""
     desc = re.split(r"\b(?:produits similaires|vous aimerez|avis clients|dans la meme categorie|"
                     r"autres produits|questions frequentes|produits associés)\b", desc, maxsplit=1, flags=re.I)[0]
     # A specification table may follow the description.
-    rows = " ".join(strip_tags(row) for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", details, re.I | re.S))
+    rows = "" if specs else " ".join(strip_tags(row) for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", details, re.I | re.S))
     fields = normalize_text(rows[:3500] + " " + before[:3500])
     data = {"description": desc.strip(" :")[:4000], "grade": _structured_grade(fields)}
     for key, pattern in (
@@ -118,6 +129,9 @@ def product_details(body: str, query: ParsedQuery) -> dict[str, str] | None:
         match = re.search(pattern, fields)
         if match:
             data[key] = match[1].upper().replace(" ", "-") if key == "reference" else match[1]
+    if specs.get("reference"):
+        data["supplier_ref"] = specs["reference"][:64]
+    data.update(third_party_fields(before[:3500] + " " + data["description"]))
     if "chassis compatible" in normalize_text(strip_tags(heading[1]) + " " + before):
         data["frame"] = "compatible"
     return data

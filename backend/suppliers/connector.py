@@ -18,6 +18,7 @@ from backend.classifier import (
     ParsedQuery,
     classify_quality,
     is_plausible_part_price,
+    normalize_text,
     screen_offer_title,
     title_matches_query,
 )
@@ -478,7 +479,16 @@ async def _check_ambiguous_offers(supplier, parsed, offers, deadline):
                               unquote(target.path), re.I)):
             pending.setdefault(url, []).append(offer)
     cookies = db.get_session_cookie_header(supplier["id"]) if pending else ""
-    for url, group in list(pending.items())[:2]:
+    # Spend the two lookups on distinct listings before checking frame variants of the same model.
+    # Each result still applies only to its own URL.
+    first, variants = {}, []
+    for url, group in pending.items():
+        family = re.sub(r"\b(?:avec|sans) chassis\b", "", normalize_text(group[0]["product_title"])).strip()
+        if family in first:
+            variants.append((url, group))
+        else:
+            first[family] = (url, group)
+    for url, group in (list(first.values()) + variants)[:2]:
         remaining = min(3.0, deadline - time.perf_counter())
         if remaining < 0.5:
             break

@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700;800&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=4.2" />
+  <link rel="stylesheet" href="/static/styles.css?v=4.3" />
   <link rel="stylesheet" href="/static/counter.css?v=4.4" />
 </head>
 <body>
@@ -482,7 +482,8 @@
         <div>
           <span class="eyebrow">MARGES &amp; MAIN D'ŒUVRE</span>
           <h2>Règles de tarification (HT → Prix Client TTC)</h2>
-          <p>Calibrées sur votre grille (15 € HT → 40 €, 25 € HT → 70 €, 100 € HT → 140 €) et entièrement ajustables.</p>
+          <p>Chaque gamme part de sa médiane HT. Le devis respecte 40 € TTC minimum par réparation, la marge minimale et un écart d’au moins 5 € entre gammes.</p>
+          <p>Le conseil compare les gammes en stock. Le prix TTC est divisé par un coefficient de 1 en entrée de gamme, augmenté de 0,2 par niveau. Le plus petit résultat est privilégié.</p>
         </div>
         <div style="display:flex; gap:8px;">
           <button type="button" class="btn" id="resetRulesBtn">Réinitialiser les défauts</button>
@@ -528,7 +529,7 @@
       </div>
 
       <div class="panel-card">
-        <h3 style="margin:0 0 12px; font-size:15px; font-weight:800; color:var(--navy-900);">Simulateur instantané</h3>
+        <h3 style="margin:0 0 12px; font-size:15px; font-weight:800; color:var(--navy-900);">Simulateur d’une gamme avant comparaison</h3>
         <div class="field-grid">
           <div class="field">
             <label for="simPriceHt">Prix fournisseur médian HT (€)</label>
@@ -859,6 +860,6 @@
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
   <script src="/static/models_catalog.js?v=3.13"></script>
-  <script src="/static/app.js?v=4.7"></script>
+  <script src="/static/app.js?v=4.9"></script>
 </body>
 </html>

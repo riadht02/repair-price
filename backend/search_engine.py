@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator
 
 from backend import db
 from backend.classifier import QUALITY_META, is_plausible_part_price, parse_query, title_matches_query
-from backend.pricing import aggregate_tiers
+from backend.pricing import aggregate_tiers, finalize_tiers
 from backend.suppliers.connector import SupplierFetchResult, fetch_supplier_offers
 
 logger = logging.getLogger("station_m.search")
@@ -370,6 +370,9 @@ async def search_events(raw_query: str, *, force_refresh: bool = False, mode: st
                             "min_supplier_ht": float(s["min_ht"]),
                             "max_supplier_ht": float(s["max_ht"]),
                             "cost_ttc": calc["cost_ttc"],
+                            "minimum_price_ttc": calc["minimum_price_ttc"],
+                            "rounding_mode": calc["rounding_mode"],
+                            "rule_price_ttc": calc["rule_price_ttc"],
                             "client_price_ttc": calc["client_price_ttc"],
                             "margin_ttc": calc["margin_ttc"],
                             "shipping_ttc": calc["shipping_ttc"],
@@ -389,6 +392,7 @@ async def search_events(raw_query: str, *, force_refresh: bool = False, mode: st
                         }
                     )
                 rebuilt.sort(key=lambda t: (int(t["rank"]), float(t["client_price_ttc"])))
+                finalize_tiers(rebuilt)
                 latest_tiers = rebuilt
 
         _persist_history(final=True)

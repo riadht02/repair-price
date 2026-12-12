@@ -609,10 +609,12 @@ function selectInspectorTier(tierKey, { showAll = false } = {}) {
 function showQualityDetails(offer) {
   const info = offer.quality_info;
   const dialog = $("#qualityDialog");
-  const options = state.qualityOptions;
+  const options = { ...state.qualityOptions };
+  if (info.unspecified_panel) options.premier_prix = "Compatible premier prix";
   const query = state.currentQuery;
   const labels = {
     reference: "Référence fabricant", quality: "Qualité", condition: "État",
+    supplier_ref: "Référence fournisseur", type: "Type de pièce", origin: "Origine",
     technology: "Technologie", frame: "Châssis", badge: "Badge fournisseur",
   };
   const canEdit = offer.raw_source !== "demo" && state.currentMode === "live";
@@ -1036,15 +1038,62 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
   });
 }
 
+const MIN_REPAIR_TTC = 40;
+
+function repairFloor(item) {
+  return item.is_custom ? 0 : Math.max(MIN_REPAIR_TTC, Number(item.minimum_price_ttc || 0));
+}
+
+function tierBounds(tier) {
+  const tiers = state.currentTiers.filter(canQuote);
+  const i = tiers.indexOf(tier);
+  const gap = Number(tier.tier_gap_ttc ?? 5);
+  const lower = i > 0 ? tiers[i - 1].client_price_ttc + gap : 0;
+  const upper = tiers[i + 1] ? tiers[i + 1].client_price_ttc - gap : Infinity;
+  return [Math.max(repairFloor(tier), Math.round(lower * 100) / 100), Math.round(upper * 100) / 100];
+}
+
+// Keep the server's quality weights when a technician edits a price locally.
+function refreshRecommendation(tiers) {
+  const eligible = tiers.filter(t => canQuote(t) && t.in_stock_count > 0 &&
+    !t.is_history_fallback && t.net_margin_ttc >= 0);
+  const score = t => Math.round(t.client_price_ttc / t.quality_weight * 1e6);
+  const winner = eligible.length > 1
+    ? eligible.sort((a, b) => score(a) - score(b) || b.rank - a.rank)[0] : null;
+  for (const t of tiers.filter(canQuote)) {
+    t.recommended = t === winner;
+    t.badge = t.recommended ? "Recommandé" : t.base_badge;
+  }
+}
+
+function recommendationText(tiers) {
+  const winner = tiers.find(t => t.recommended);
+  if (!winner) return "";
+  const available = tiers.filter(t => canQuote(t) && t.in_stock_count > 0 && t.net_margin_ttc >= 0);
+  const i = available.indexOf(winner);
+  const other = available[i - 1] || available[i + 1];
+  if (!other) return "";
+  const delta = winner.client_price_ttc - other.client_price_ttc;
+  return `Meilleur rapport qualité-prix · ${winner.short_label} · ${fmtEur(Math.abs(delta))} de ${delta > 0 ? "plus" : "moins"} que la gamme « ${other.short_label} »`;
+}
+
 function overrideTierPrice(qualityTier, newPriceTtc) {
   const tier = state.currentTiers.find((t) => t.quality_tier === qualityTier);
-  if (!tier) return;
+  if (!tier || !canQuote(tier)) return;
   if (tier._auto_client_price_ttc === undefined) {
     tier._auto_client_price_ttc = Number(tier.client_price_ttc || 0);
   }
   const parsed = Number(newPriceTtc);
-  if (Number.isNaN(parsed)) return;
-  const price = Math.max(0, Math.round(parsed * 100) / 100);
+  if (!Number.isFinite(parsed)) return;
+  const [min, max] = tierBounds(tier);
+  const price = Math.round(parsed * 100) / 100;
+  if (price < min || price > max) {
+    state.editingTierPriceKey = null;
+    const limit = price < min ? `Minimum de ${fmtEur(min)}` : `Maximum de ${fmtEur(max)}`;
+    toast(`${limit} pour respecter la marge et l’écart entre gammes.`, "err");
+    renderTiers(state.currentTiers, { fromCache: true, fromHistoryFallback: state.fromHistoryFallback });
+    return;
+  }
   const costTtc = Number(tier.cost_ttc || 0);
   const shipTtc = Number(tier.shipping_ttc || 0);
   const savEur = Number(tier.warranty_reserve_eur || 0);
@@ -1054,6 +1103,7 @@ function overrideTierPrice(qualityTier, newPriceTtc) {
   tier.margin_ttc = Math.round((price - costTtc) * 100) / 100;
   tier.net_margin_ttc = Math.round((price - costTtc - shipTtc - savEur) * 100) / 100;
   tier.net_margin_pct = price > 0 ? Math.round((tier.net_margin_ttc / price) * 1000) / 10 : 0;
+  refreshRecommendation(state.currentTiers);
   state.editingTierPriceKey = null;
 
   const qKey = state.currentQueryKey || `${state.currentPartLabel}:${state.currentDeviceModel}`;
@@ -1083,6 +1133,7 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
   }
 
   const countCls = tiers.length <= 2 ? `tiers-count-${tiers.length}` : "";
+  const recommendation = recommendationText(tiers);
 
   const html = `
     <div class="tiers-grid ${countCls}">
@@ -1108,15 +1159,17 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
             median: tier.median_supplier_ht,
           };
 
-          const isRecommended =
-            tier.quality_tier === "oled_compatible" || tier.quality_tier === "sans_message";
+          const isRecommended = tier.recommended;
+          const adjusted = tier.price_adjustment_ttc && !tier._manual_override
+            ? `<span class="tier-manual-tag tech-only" title="Règle initiale ${fmtEur(tier.rule_price_ttc)} · Minimum de 40 €, marge minimale et écart de 5 € entre gammes">Ajusté</span>`
+            : "";
           const isFallbackTier = Boolean(tier.is_history_fallback || fromHistoryFallback);
           const isSelected = !state.inspectorShowAll && tier.quality_tier === state.selectedTierKey;
           const isEditingPrice = state.editingTierPriceKey === tier.quality_tier;
           const badgeClass =
             tier.badge === "Officiel"
               ? "pill-accent"
-              : tier.badge === "Recommandé"
+              : isRecommended
               ? "pill-green"
               : tier.badge === "Dalle origine"
               ? "pill-amber"
@@ -1148,7 +1201,7 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
           const supCount = Number(tier.supplier_count || 0);
 
           const priceDisplayHtml = isEditingPrice
-            ? `<input type="number" class="tier-price-inline-input" data-tier-price-input="${esc(tier.quality_tier)}" value="${Number(tier.client_price_ttc)}" min="0" step="1" aria-label="Prix client TTC" />`
+            ? `<input type="number" class="tier-price-inline-input" data-tier-price-input="${esc(tier.quality_tier)}" value="${Number(tier.client_price_ttc)}" min="${tierBounds(tier)[0]}" step="0.01" aria-label="Prix client TTC" />`
             : `<div class="client-price-val mono">${fmtEur(tier.client_price_ttc)}</div>`;
 
           return `
@@ -1177,7 +1230,7 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
                   </div>
                   <div class="tier-price-subrow">
                     <span class="client-price-label">${isFallbackTier ? "Historique TTC" : "TTC posé"}</span>
-                    ${tier._manual_override ? `<span class="tier-manual-tag tech-only">Modifié</span>` : ""}
+                    ${tier._manual_override ? `<span class="tier-manual-tag tech-only">Modifié</span>` : adjusted}
                   </div>
                 </div>
                 <div class="tier-quick-stats tech-only">
@@ -1203,6 +1256,7 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
         })
         .join("")}
     </div>
+    ${recommendation ? `<div class="quote-recommendation" title="Comparaison des gammes en stock selon le prix TTC et le niveau de qualité">${esc(recommendation)}</div>` : ""}
     <section id="tierInspector" class="tier-inspector tech-only" aria-label="Détail des offres fournisseurs"></section>
   `;
 
@@ -1325,7 +1379,17 @@ function loadCartFromStorage() {
     const raw = localStorage.getItem(CART_STORAGE_KEY);
     if (!raw) return;
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed.items)) state.cart = parsed.items;
+    if (Array.isArray(parsed.items)) {
+      state.cart = parsed.items;
+      let adjusted = false;
+      for (const item of state.cart) {
+        if (item.client_price_ttc < repairFloor(item)) {
+          item.client_price_ttc = repairFloor(item);
+          adjusted = true;
+        }
+      }
+      if (adjusted) toast("Le minimum de réparation a été appliqué au panier restauré.");
+    }
     if (typeof parsed.bundleEnabled === "boolean") state.cartBundleEnabled = parsed.bundleEnabled;
     if (typeof parsed.bundleDiscount === "number" && parsed.bundleDiscount >= 0) {
       state.cartBundleDiscount = parsed.bundleDiscount;
@@ -1382,6 +1446,7 @@ function addTierToCart(qualityTier) {
     quality_tier: tier.quality_tier,
     quality_label: tier.short_label || tier.label,
     client_price_ttc: Number(tier.client_price_ttc || 0),
+    minimum_price_ttc: repairFloor(tier),
     original_price_ttc: Number(tier._auto_client_price_ttc ?? tier.client_price_ttc ?? 0),
     cost_ttc: Number(tier.cost_ttc || 0),
     shipping_ttc: Number(tier.shipping_ttc || 0),
@@ -1478,10 +1543,12 @@ function computeCartSummary() {
   const subtotalTtc = state.cart.reduce((s, it) => s + Number(it.client_price_ttc || 0), 0);
   const perExtra = state.cartBundleEnabled ? Math.max(0, Number(state.cartBundleDiscount || 0)) : 0;
   const rawBundle = count >= 2 ? perExtra * (count - 1) : 0;
-  const bundleDiscount = Math.min(rawBundle, Math.max(0, subtotalTtc - 10));
+  const floor = state.cart.reduce((sum, item) => sum + repairFloor(item), 0);
+  const discountRoom = Math.max(0, Math.round((subtotalTtc - floor) * 100) / 100);
+  const bundleDiscount = Math.min(rawBundle, discountRoom);
   const manualDiscount = Math.min(
     Math.max(0, Number(state.cartManualDiscount || 0)),
-    Math.max(0, subtotalTtc - bundleDiscount)
+    Math.max(0, discountRoom - bundleDiscount)
   );
   const totalDiscount = Math.round((bundleDiscount + manualDiscount) * 100) / 100;
   const totalTtc = Math.max(0, Math.round((subtotalTtc - totalDiscount) * 100) / 100);
@@ -1499,6 +1566,7 @@ function computeCartSummary() {
     bundleDiscount,
     manualDiscount,
     totalDiscount,
+    discountLimited: rawBundle + Number(state.cartManualDiscount || 0) > discountRoom + 0.005,
     totalTtc,
     totalCostTtc,
     sharedShipping,
@@ -1541,6 +1609,7 @@ function updateCartTotalsAndDock() {
     if (sum.manualDiscount > 0) discParts.push(`Libre −${fmtEur(sum.manualDiscount)}`);
     totalsEl.innerHTML = `
       <div class="cart-totals-left">
+        ${sum.discountLimited ? '<span class="pill pill-amber tech-only">Remise plafonnée au minimum des réparations</span>' : ""}
         ${sum.totalDiscount > 0 ? `<span>Sous-total : <strong class="mono">${fmtEur(sum.subtotalTtc)}</strong></span><span class="pill pill-green">Remise : ${esc(discParts.join(" · "))}</span>` : ""}
         <span class="tech-only">Achat pièces TTC : <strong class="mono">${fmtEurExact(sum.totalCostTtc)}</strong> (Port ${fmtEurExact(sum.sharedShipping)} · SAV ${fmtEurExact(sum.totalSav)})</span>
         <span class="pill ${netPillClass} tech-only">Marge nette réelle : ${sum.netMarginTtc >= 0 ? "+" : ""}${fmtEurExact(sum.netMarginTtc)} (${sum.netMarginPct.toFixed(0)} %)</span>
@@ -1618,7 +1687,7 @@ function renderRepairCart() {
               <div class="cart-item-right">
                 <div class="cart-price-stepper">
                   <button type="button" class="cart-step-btn" data-cart-step="${idx}" data-delta="-5" title="−5 €">−5</button>
-                  <input type="number" class="cart-price-input mono" data-cart-price="${idx}" value="${Number(it.client_price_ttc || 0)}" min="0" step="1" aria-label="Prix TTC" />
+                  <input type="number" class="cart-price-input mono" data-cart-price="${idx}" value="${Number(it.client_price_ttc || 0)}" min="${repairFloor(it)}" step="0.01" aria-label="Prix TTC" />
                   <button type="button" class="cart-step-btn" data-cart-step="${idx}" data-delta="5" title="+5 €">+5</button>
                   ${priceModified ? `<button type="button" class="cart-reset-price-btn" data-cart-reset-price="${idx}" title="Rétablir ${fmtEur(origPrice)}">↺</button>` : ""}
                 </div>
@@ -1659,7 +1728,9 @@ function renderRepairCart() {
       const delta = Number(btn.dataset.delta || 0);
       const item = state.cart[idx];
       if (!item) return;
-      item.client_price_ttc = Math.max(0, Math.round((Number(item.client_price_ttc || 0) + delta) * 100) / 100);
+      const desired = Math.round((Number(item.client_price_ttc || 0) + delta) * 100) / 100;
+      item.client_price_ttc = Math.max(repairFloor(item), desired);
+      if (desired < repairFloor(item)) toast(`Prix minimum de cette réparation · ${fmtEur(repairFloor(item))}`, "err");
       saveCartToStorage();
       renderRepairCart();
     });
@@ -1671,7 +1742,8 @@ function renderRepairCart() {
       const item = state.cart[idx];
       if (!item) return;
       const v = parseFloat(inp.value);
-      item.client_price_ttc = Number.isNaN(v) || v < 0 ? 0 : Math.round(v * 100) / 100;
+      if (!Number.isFinite(v)) return;
+      item.client_price_ttc = Math.max(repairFloor(item), Math.round(v * 100) / 100);
       const lineMargin = Math.round((item.client_price_ttc - Number(item.cost_ttc || 0)) * 100) / 100;
       const subEl = $(`[data-cart-sub="${idx}"]`);
       if (subEl) {
@@ -1681,6 +1753,7 @@ function renderRepairCart() {
       updateCartTotalsAndDock();
     });
     inp.addEventListener("blur", () => {
+      if (Number(inp.value) < Number(inp.min)) toast(`Prix minimum de cette réparation · ${fmtEur(inp.min)}`, "err");
       renderRepairCart();
     });
   });
@@ -1690,7 +1763,7 @@ function renderRepairCart() {
       const idx = Number(btn.dataset.cartResetPrice);
       const item = state.cart[idx];
       if (!item || item.original_price_ttc === undefined) return;
-      item.client_price_ttc = Number(item.original_price_ttc);
+      item.client_price_ttc = Math.max(repairFloor(item), Number(item.original_price_ttc));
       saveCartToStorage();
       renderRepairCart();
     });
@@ -4410,7 +4483,7 @@ function toggleMultiPartTierInCart(partCat, qualityTier) {
   const partData = state.multiPartData[partCat];
   if (!partData || !Array.isArray(partData.tiers)) return;
   const tier = partData.tiers.find((t) => t.quality_tier === qualityTier);
-  if (!tier) return;
+  if (!tier || !canQuote(tier)) return;
 
   const qKey = partData.query_key || `${partData.part_label}:${partData.device_model}`;
   const item = {
@@ -4421,6 +4494,7 @@ function toggleMultiPartTierInCart(partCat, qualityTier) {
     quality_tier: tier.quality_tier,
     quality_label: tier.short_label || tier.label,
     client_price_ttc: Number(tier.client_price_ttc || 0),
+    minimum_price_ttc: repairFloor(tier),
     original_price_ttc: Number(tier._auto_client_price_ttc ?? tier.client_price_ttc ?? 0),
     cost_ttc: Number(tier.cost_ttc || 0),
     shipping_ttc: Number(tier.shipping_ttc || 0),
@@ -4487,9 +4561,9 @@ function renderMultiPartGrid() {
         bodyHtml = `<div class="mp-tiers-list">${tiers
           .map((t) => {
             if (!canQuote(t)) return '<div class="mp-tier-row tech-only">Qualité à vérifier · hors devis</div>';
-            const isRec = t.badge === "Recommandé";
+            const isRec = t.recommended;
             const badgeCls =
-              t.badge === "Recommandé"
+              isRec
                 ? "pill-gold"
                 : t.badge === "Officiel"
                 ? "pill-green"

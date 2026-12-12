@@ -2816,7 +2816,7 @@ const ctx = vm.createContext({
 
 const code = fs.readFileSync('frontend/app.js', 'utf8').split(/\r?\n\(async function init\(\)/)[0];
 const quoteApi = vm.runInContext(
-  code + '\n;({ state, isOriginalQualityTier, buildWarrantyNoticeText, buildCartQuoteText, renderPrintQuoteSheet });',
+  code + '\n;({ state, isOriginalQualityTier, buildWarrantyNoticeText, buildCartQuoteText, renderPrintQuoteSheet, computeCartSummary, refreshRecommendation, tierBounds });',
   ctx
 );
 
@@ -2864,6 +2864,30 @@ assert(txtComp.includes('non incluse sur pièce compatible'));
 quoteApi.renderPrintQuoteSheet();
 assert(!printSheet.innerHTML.includes('Incluse (origine)'));
 assert(printSheet.innerHTML.includes('Non incluse'));
+
+// D. A pack and a manual discount share the same per-repair floor.
+quoteApi.state.cartManualDiscount = 50;
+assert.strictEqual(quoteApi.computeCartSummary().totalTtc, 40);
+quoteApi.state.cart.push({client_price_ttc: 55, minimum_price_ttc: 45});
+const summary = quoteApi.computeCartSummary();
+assert.strictEqual(summary.totalTtc, 85);
+assert.strictEqual(summary.bundleDiscount, 10);
+assert.strictEqual(summary.manualDiscount, 0);
+assert(summary.discountLimited);
+
+// E. Changing the original's price on the Redmi 13C moves the recommendation.
+const tiers = [40,45,50,55].map((price,i) => ({
+  client_price_ttc:price, rank:i+1, in_stock_count:1, net_margin_ttc:20,
+  quality_weight:1+i*0.2, base_badge:'Gamme', quality_tier:String(i)
+}));
+quoteApi.state.currentTiers=tiers;
+assert.deepStrictEqual(Array.from(quoteApi.tierBounds(tiers[1])), [45,45]);
+quoteApi.refreshRecommendation(tiers);
+assert(tiers[3].recommended);
+tiers[3].client_price_ttc=60;
+quoteApi.refreshRecommendation(tiers);
+assert(tiers[2].recommended && !tiers[3].recommended);
+assert.strictEqual(tiers[3].badge, 'Gamme');
 """
         proc = subprocess.run(
             [node_bin, "-e", node_script],

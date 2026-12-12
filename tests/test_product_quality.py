@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from backend import db
 from backend.classifier import parse_query
 from backend.main import QualityValidation, api_validate_quality
+from backend.pricing import aggregate_tiers
 from backend.product_quality import DETAIL_TTL, REFERENCE_TTL
 from backend.suppliers import connector
 from backend.suppliers.parsers import product_details
@@ -107,6 +108,64 @@ class ProductQualityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["grade"], "Original reconditionné")
         self.assertNotIn("Commentaire", data["description"])
         self.assertEqual(self.save(data)["quality_tier"], "original_recond")
+
+    def test_utopya_selected_grade_not_url_or_other_variants(self):
+        query = parse_query("écran Redmi 13C")
+        title = "Ecran Complet Poco M6 5G/Redmi 13C 5G (Avec Châssis)"
+        body = (f"<h1>{title}</h1><h2>Qualités disponibles</h2>"
+                "<a>Refurb</a><a>Avec Châssis</a>"
+                "<h2>Accessoires compatibles</h2><div>Qualité Service Pack</div>"
+                '<div class="uto-pp__specrow"><dt>Compatibilité</dt><dd>Poco M6 5G</dd></div>'
+                '<div class="uto-pp__specrow"><dt>Qualité </dt><dd>Compatible</dd></div>'
+                '<div class="uto-pp__specrow"><dt>Référence</dt><dd>ECN-POCOM6@</dd></div>'
+                '<div class="uto-pp__prose"><h3>Caractéristiques techniques</h3><ul>'
+                '<li>Type : pièce détachée compatible (non OEM)</li>'
+                '<li>Origine : sélection de fabricants tiers validés par UTOPYA</li></ul></div>')
+        data = product_details(body, query)
+        self.assertEqual(data["origin"], "Fabricants tiers")
+        self.assertNotIn("Refurb", data["description"])
+        offer = self.save(data, supplier_id="utopya", sku="", product_title=title, price_ht=7.70,
+                          product_url="https://www.utopya.fr/ecran-complet-noir-poco-m6-avec-chassis-relife.html")
+        db.store_supplier_offers(query.query_key, "utopya", [offer])
+        for item in (offer, db.get_cached_offers(query.query_key)[0]):
+            self.assertEqual(item["quality_tier"], "premier_prix")
+            self.assertEqual(item["quality_info"]["source"], "Caractéristiques de la fiche")
+            self.assertEqual(item["quality_info"]["facts"]["quality"], "compatible")
+            self.assertEqual(item["part_ref"], "ECN-POCOM6@")
+            tier, = aggregate_tiers([item], "ecran", db.list_pricing_rules(), tva_rate=20)
+            self.assertNotIn("LCD", tier["label"])
+            self.assertEqual(tier["median_supplier_ht"], 7.70)
+
+    def test_compatible_piece_does_not_imply_lcd_or_override_oled(self):
+        self.assertEqual(self.save({"quality": "compatible"})["quality_tier"], "premier_prix")
+        for detail in ("Type : pièce détachée compatible (non OEM)",
+                       "Origine : sélection de fabricants tiers validés par UTOPYA"):
+            result = self.save(product_details(self.heading + "<h3>Description</h3>" + detail, self.query))
+            self.assertEqual(result["quality_tier"], "premier_prix")
+        for detail in ("Modèle compatible : Galaxy S25 Ultra", "Châssis compatible",
+                       "Accessoires compatibles", "Compatible avec l'écran original"):
+            result = self.save(product_details(self.heading + detail, self.query))
+            self.assertEqual(result["quality_tier"], "a_verifier")
+        self.assertEqual(self.save({"quality": "compatible", "technology": "oled"})["quality_tier"],
+                         "oled_compatible")
+        self.assertEqual(self.save({"quality": "compatible"}, product_title=self.title + " Soft OLED")["quality_tier"],
+                         "oled_compatible")
+        self.assertEqual(self.save({"quality": "compatible", "description": "Technologie OLED flexible"})["quality_tier"],
+                         "oled_compatible")
+
+    async def test_check_different_models_before_frame_variants(self):
+        shop = db.get_supplier("utopya")
+        parsed = parse_query("écran Redmi 13C")
+        titles = ["Écran Redmi 13C 4G/Poco C65 (Avec Châssis)", "Écran Redmi 13C 4G/Poco C65 (Sans Châssis)",
+                  "Écran Redmi 13C 4G/Poco C65", "Écran Poco M6 5G/Redmi 13C 5G (Avec Châssis)"]
+        offers = [dict(product_title=t, supplier_id="utopya", product_url=f"{shop['base_url']}/ecran-{i}")
+                  for i, t in enumerate(titles)]
+        pages = [(200, "text/html", f"<h1>{titles[i]}</h1>Qualité : Compatible") for i in [0, 3]]
+        with patch.object(connector, "_sync_http_get", side_effect=pages) as get:
+            await connector._check_ambiguous_offers(shop, parsed, offers, time.perf_counter() + 5)
+        self.assertEqual([call.args[0] for call in get.call_args_list], [offers[i]["product_url"] for i in [0, 3]])
+        self.assertEqual([o["quality_tier"] for o in offers],
+                         ["premier_prix", "a_verifier", "a_verifier", "premier_prix"])
 
     async def test_no_extra_requests_for_clear_offers_and_no_price_heuristic(self):
         for price in (30, 200):
