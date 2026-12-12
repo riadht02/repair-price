@@ -9,6 +9,9 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+from backend.classifier import ParsedQuery, normalize_text, title_matches_query
+from backend.product_quality import third_party_fields
+
 
 @dataclass
 class RawProduct:
@@ -17,6 +20,7 @@ class RawProduct:
     url: str = ""
     sku: str = ""
     in_stock: bool = True
+    quality_badge: str = ""
 
 
 LOGIN_GATE_MARKERS = (
@@ -79,6 +83,79 @@ def strip_tags(fragment: str) -> str:
     text = re.sub(r"<[^>]+>", " ", fragment)
     text = html.unescape(text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def product_details(body: str, query: ParsedQuery) -> dict[str, str] | None:
+    """Keep only product fields and a bounded description, never the signed-in page."""
+    content = _LOGIN_LAYOUT.sub(" ", body)
+    heading = re.search(r"<h1\b[^>]*>(.*?)</h1>", content, re.I | re.S)
+    if not heading or not title_matches_query(strip_tags(heading[1]), query):
+        return None
+    details = re.split(
+        r"""<(?:section|div|ul|aside|article|li)\b[^>]*\b(?:class|id)=["'][^"']*\b(?:related|upsell|crosssell|"""
+        r"""accessories|product-miniature|product-item|recommendations|reviews(?!-summary|-actions)|similar)\b""",
+        content[heading.end():], maxsplit=1, flags=re.I,
+    )[0][:100000]
+    # Utopya lists other grades and accessories before the selected product's specifications.
+    # Read its own rows and prose only, not the neighbouring "Refurb" option.
+    spec_rows = re.findall(
+        r"""<div\b[^>]*class=["'][^"']*\buto-pp__specrow\b[^"']*["'][^>]*>\s*"""
+        r"""<dt\b[^>]*>(.*?)</dt>\s*<dd\b[^>]*>(.*?)</dd>""", details, re.I | re.S,
+    )
+    specs = {normalize_text(strip_tags(key)): strip_tags(value) for key, value in spec_rows}
+    description = re.search(
+        r"""<(div|section|article|p)\b[^>]*class=["'][^"']*\buto-pp__prose\b[^"']*["'][^>]*>"""
+        r"""(.*?)</\1\s*>""", details, re.I | re.S,
+    ) or re.search(
+        r"""<(div|section|article|p)\b[^>]*(?:itemprop|id|class)=["'][^"']*\bdescription\b[^"']*["'][^>]*>"""
+        r"""(.*?)</\1\s*>""", details, re.I | re.S,
+    )
+    text = " ".join(f"{key} {value}" for key, value in specs.items()) if specs else strip_tags(details)
+    sections = re.split(r"\bdescription(?: du produit)?\b", text, maxsplit=1, flags=re.I)
+    before = sections[0]
+    desc = strip_tags(description[2]) if description else sections[1] if len(sections) > 1 else ""
+    desc = re.split(r"\b(?:produits similaires|vous aimerez|avis clients|dans la meme categorie|"
+                    r"autres produits|questions frequentes|produits associés)\b", desc, maxsplit=1, flags=re.I)[0]
+    # A specification table may follow the description.
+    rows = "" if specs else " ".join(strip_tags(row) for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", details, re.I | re.S))
+    fields = normalize_text(rows[:3500] + " " + before[:3500])
+    data = {"description": desc.strip(" :")[:4000], "grade": _structured_grade(fields)}
+    for key, pattern in (
+        ("reference", r"\b(?:reference (?:fabricant|constructeur)|ref fabricant|mpn) ((?:gh\d{2}|661|eb) [a-z0-9]{4,14})\b"),
+        ("quality", r"\b(?:qualite|gamme|type) (origine|originale?|service pack|compatible|reconditionne\w*|oem|soft oled|hard oled|incell)\b"),
+        ("condition", r"\b(?:etat|piece d origine) (neuf|neuve|reconditionne\w*|pulled|demonte\w*|occasion|refurbished)\b"),
+        ("technology", r"\b(?:technologie|type de dalle|type d ecran) ((?:soft |hard )?oled|amoled|incell|in cell|lcd|tft|ltps)\b"),
+    ):
+        match = re.search(pattern, fields)
+        if match:
+            data[key] = match[1].upper().replace(" ", "-") if key == "reference" else match[1]
+    if specs.get("reference"):
+        data["supplier_ref"] = specs["reference"][:64]
+    data.update(third_party_fields(before[:3500] + " " + data["description"]))
+    if "chassis compatible" in normalize_text(strip_tags(heading[1]) + " " + before):
+        data["frame"] = "compatible"
+    return data
+
+
+def screen_detail_quality(body: str, query: ParsedQuery) -> str:
+    return (product_details(body, query) or {}).get("grade", "")
+
+
+def _structured_grade(text: str) -> str:
+    origin = re.search(r"\b(?:type|qualite|gamme|fabrication) (?:origine|originale?|service pack)\b", text)
+    if re.search(r"\b(?:etat|qualite|gamme|piece d origine) (?:origine |originale? )?(?:reconditionne\w*|refurbished|pulled|relife|demonte\w*)\b", text):
+        return "Original reconditionné"
+    if origin and re.search(r"\b(?:etat|piece d origine) (?:neuf|neuve)\b", text):
+        return "Origine neuf"
+    if re.search(r"\b(?:qualite|gamme|type) service pack\b", text):
+        return "Service Pack"
+    lcd = re.search(r"\b(?:qualite|technologie|type de dalle|type d ecran) (lcd|incell|in cell|tft|ltps)\b", text)
+    if lcd and not origin:
+        return lcd[1].upper()
+    oled = re.search(r"\b(?:qualite|technologie|type de dalle|type d ecran) ((?:soft |hard )?oled)\b", text)
+    if oled and not origin and (re.search(r"\b(?:qualite|gamme|type) compatible\b", text) or oled[1] != "oled"):
+        return oled[1].upper() + " compatible"
+    return ""
 
 
 def _detect_in_stock(block: str) -> bool:
@@ -326,11 +403,14 @@ def parse_mobilax_json(body: str, base_url: str) -> tuple[list[RawProduct], bool
             continue
         # Append explicit brand / quality metadata from Mobilax JSON if not already in the title
         title_low_m = title.lower()
+        quality_badge = ""
         for meta_key in ("brand_name", "brand", "manufacturer_name", "manufacturer", "quality_name", "quality"):
             mv = p.get(meta_key)
             if isinstance(mv, dict):
                 mv = mv.get("name") or mv.get("label") or ""
             mv_str = str(mv or "").strip()
+            if meta_key.startswith("quality") and 2 <= len(mv_str) <= 32 and not mv_str.isnumeric():
+                quality_badge = mv_str
             if (
                 mv_str
                 and 2 <= len(mv_str) <= 24
@@ -363,6 +443,7 @@ def parse_mobilax_json(body: str, base_url: str) -> tuple[list[RawProduct], bool
                 url=href,
                 sku=str(p.get("id") or p.get("ean13") or ""),
                 in_stock=in_stock,
+                quality_badge=quality_badge,
             )
         )
 
@@ -727,6 +808,18 @@ def parse_foneday_json(
     return out, auth_needed
 
 
+def _magento_badge_markup(block: str) -> str:
+    """Keep the entire card, excluding scripts and any filters following the last item."""
+    markup = _LOGIN_LAYOUT.sub(" ", block)
+    tag = "li" if markup[:3].lower() == "<li" else "div"
+    depth = 0
+    for match in re.finditer(rf"<(/?){tag}\b[^>]*>", markup, re.I):
+        depth += -1 if match[1] else 1
+        if depth == 0:
+            return markup[:match.end()]
+    return markup
+
+
 def parse_magento_html(body: str, base_url: str) -> tuple[list[RawProduct], bool]:
     """Parse Magento 2 search results (Utopya div.product-item, Pieces2Mobile & LCD-Phone li.product-item)."""
     out: list[RawProduct] = []
@@ -766,10 +859,21 @@ def parse_magento_html(body: str, base_url: str) -> tuple[list[RawProduct], bool
 
         # Utopya / Magento cards render brand & quality badges ("Service Pack", "ReLife", "ZY", "JK", "Soft OLED"...)
         # above the image outside <a class="product-item-link">; append missing brand/tech tags cleanly.
-        card_head = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", block[:2600], flags=re.I | re.S)
+        card = _magento_badge_markup(block)
+        listing_title = title
+        # A quality label may be split across nodes or supplied as the alt text of a badge.
+        badge_text = strip_tags(card)
+        badge_attributes = re.findall(
+            r"""\b(?:alt|title|aria-label|data-quality)\s*=\s*["']([^"']*)["']""", card, re.I,
+        )
+        service_pack = r"\bservice[\s-]*pack\b"
+        if not re.search(service_pack, title, re.I) and (
+            re.search(service_pack, badge_text, re.I)
+            or any(re.fullmatch(service_pack, html.unescape(v).strip(), re.I) for v in badge_attributes)
+        ):
+            title += " (Service Pack)"
         title_low = title.lower()
         for badge_kw, badge_tag in (
-            ("service pack", "(Service Pack)"),
             ("relife", "(ReLife)"),
             ("zy", "(ZY)"),
             ("jk", "(JK)"),
@@ -786,7 +890,7 @@ def parse_magento_html(body: str, base_url: str) -> tuple[list[RawProduct], bool
             ("fhd incell", "(FHD Incell)"),
         ):
             if not re.search(rf"\b{re.escape(badge_kw)}\b", title_low):
-                if re.search(rf">\s*{re.escape(badge_kw)}\s*<", card_head, re.IGNORECASE):
+                if re.search(rf">\s*{re.escape(badge_kw)}\s*<", card, re.IGNORECASE):
                     title = f"{title} {badge_tag}"
                     title_low = title.lower()
                     break
@@ -811,7 +915,8 @@ def parse_magento_html(body: str, base_url: str) -> tuple[list[RawProduct], bool
 
         in_stock = _detect_in_stock(block)
         sku = _extract_block_sku(block)
-        out.append(RawProduct(title=title, price_ht=price_val, url=href, sku=sku, in_stock=in_stock))
+        out.append(RawProduct(title=title, price_ht=price_val, url=href, sku=sku, in_stock=in_stock,
+                              quality_badge=title[len(listing_title):].strip()))
 
     auth_needed = _needs_auth_from_items(body, out)
     return out, auth_needed

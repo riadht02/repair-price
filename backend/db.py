@@ -20,7 +20,11 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
-from backend.classifier import MIN_PART_PRICE_HT, ParsedQuery, is_plausible_part_price, title_matches_query
+from backend import product_quality
+
+from backend.classifier import (
+    MIN_PART_PRICE_HT, ParsedQuery, QUALITY_META, is_plausible_part_price, screen_offer_title, title_matches_query,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("REPAIR_PRICE_DATA_DIR", str(BASE_DIR / "data")))
@@ -442,7 +446,7 @@ DEFAULT_PRICING_RULES: list[dict[str, Any]] = [
 DEFAULT_SETTINGS: dict[str, str] = {
     "shop_name": "STATION M",
     "tva_rate": "20",
-    "cache_ttl_hours": "24",
+    "cache_ttl_hours": "1",
     "supplier_timeout_sec": "6",
     "default_rounding_mode": "nearest_5",
     "demo_mode": "off",  # "off" (Live B2B par défaut), "on" (Mode Démo explicite), ou "auto"
@@ -545,6 +549,27 @@ def init_db(db_path: Path | None = None) -> None:
             CREATE INDEX IF NOT EXISTS idx_price_cache_query
                 ON price_cache (query_key, supplier_id);
 
+            CREATE TABLE IF NOT EXISTS product_quality (
+                product_id TEXT PRIMARY KEY,
+                supplier_id TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                details TEXT NOT NULL DEFAULT '',
+                checked_at REAL NOT NULL DEFAULT 0,
+                reference TEXT NOT NULL DEFAULT '',
+                reference_at REAL NOT NULL DEFAULT 0,
+                manual_tier TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS search_misses (
+                query_key TEXT NOT NULL,
+                supplier_id TEXT NOT NULL,
+                demo INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                checked_at REAL NOT NULL,
+                session_epoch INTEGER NOT NULL,
+                PRIMARY KEY (query_key, supplier_id, demo)
+            );
+
             CREATE TABLE IF NOT EXISTS catalog_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 supplier_id TEXT NOT NULL,
@@ -624,6 +649,8 @@ def init_db(db_path: Path | None = None) -> None:
         )
 
         # Safe incremental column migration for existing shop SQLite databases
+        if "quality_badge" not in {r[1] for r in conn.execute("PRAGMA table_info(price_cache)")}:
+            conn.execute("ALTER TABLE price_cache ADD COLUMN quality_badge TEXT NOT NULL DEFAULT ''")
         cols = {r[1] for r in conn.execute("PRAGMA table_info(suppliers)").fetchall()}
         if "pause_until" not in cols:
             conn.execute("ALTER TABLE suppliers ADD COLUMN pause_until REAL NOT NULL DEFAULT 0")
@@ -641,6 +668,11 @@ def init_db(db_path: Path | None = None) -> None:
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                 (k, v),
             )
+
+        # Migrate the former preview-only cache default once. Preserve custom durations.
+        if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+            conn.execute("UPDATE settings SET value='1' WHERE key='cache_ttl_hours' AND value='24'")
+            conn.execute("PRAGMA user_version=1")
 
         # Seed default suppliers
         for sup in DEFAULT_SUPPLIERS:
@@ -761,6 +793,7 @@ def install_session(supplier_id: str, candidate: Path, epoch: int, status: str, 
 
 def disconnect_session(supplier_id: str) -> None:
     with get_conn() as conn:
+        _invalidate_supplier_cache(conn, supplier_id)
         conn.execute("UPDATE suppliers SET session_epoch=session_epoch+1, auto_login_paused=1, last_status='disconnected', "
                      "last_message='Session déconnectée', last_checked_at=? WHERE id=?", (time.time(), supplier_id))
         clear_session_cookies(supplier_id)
@@ -1130,6 +1163,7 @@ def get_supplier(supplier_id: str, db_path: Path | None = None) -> dict[str, Any
 def upsert_supplier(data: dict[str, Any], db_path: Path | None = None) -> dict[str, Any]:
     with get_conn(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        _invalidate_supplier_cache(conn, data["id"])
         old = conn.execute("SELECT base_url FROM suppliers WHERE id=?", (data["id"],)).fetchone()
         if old:
             old_url, new_url = urlsplit(old[0]), urlsplit(data["base_url"])
@@ -1198,6 +1232,8 @@ def update_supplier_runtime(
 def delete_supplier(supplier_id: str, db_path: Path | None = None) -> None:
     clear_session_cookies(supplier_id)
     with get_conn(db_path) as conn:
+        _invalidate_supplier_cache(conn, supplier_id)
+        conn.execute("DELETE FROM product_quality WHERE supplier_id=?", (supplier_id,))
         conn.execute("DELETE FROM suppliers WHERE id = ?", (supplier_id,))
         conn.execute("DELETE FROM catalog_items WHERE supplier_id = ?", (supplier_id,))
 
@@ -1294,9 +1330,102 @@ def reset_default_pricing_rules(db_path: Path | None = None) -> list[dict[str, A
     return list_pricing_rules(db_path)
 
 
+def _invalidate_supplier_cache(conn: sqlite3.Connection, supplier_id: str) -> None:
+    conn.execute("DELETE FROM price_cache WHERE supplier_id=?", (supplier_id,))
+    conn.execute("DELETE FROM search_misses WHERE supplier_id=?", (supplier_id,))
+
+
+def get_cached_misses(query_key: str, ttl_hours: float, demo: bool) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT * FROM search_misses
+               WHERE query_key=? AND demo=? AND checked_at > ?""",
+            (query_key, demo, time.time() - ttl_hours * 3600),
+        )
+        return [dict(row) for row in rows]
+
+
+def apply_product_quality(offers, category, conn=None, *, fresh_listing=False):
+    """Read all relevant sheets in one query, including on an ordinary price cache hit."""
+    if not offers:
+        return []
+    if conn is None:
+        with get_conn() as connection:
+            return apply_product_quality(offers, category, connection, fresh_listing=fresh_listing)
+    keys = [product_quality.product_id(o, category) for o in offers]
+    saved = {}
+    for start in range(0, len(keys), 500):
+        batch = keys[start:start + 500]
+        marks = ",".join("?" for _ in batch)
+        for row in conn.execute(f"SELECT * FROM product_quality WHERE product_id IN ({marks})", batch):
+            saved[row["product_id"]] = row
+    now = time.time()
+    pending = []
+    for key, offer in zip(keys, offers):
+        record = saved.get(key)
+        if fresh_listing and record and record["signature"] != product_quality.listing_signature(offer):
+            conn.execute("DELETE FROM product_quality WHERE product_id=? AND signature=?", (key, record["signature"]))
+            record = None
+        if product_quality.explain(offer, category, record, now):
+            pending.append(offer)
+    return pending
+
+
+def save_product_details(offer, category, data):
+    key = product_quality.product_id(offer, category)
+    signature = product_quality.listing_signature(offer)
+    encoded = json.dumps(data, sort_keys=True, ensure_ascii=False)
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        previous = conn.execute("SELECT * FROM product_quality WHERE product_id=?", (key,)).fetchone()
+        same = previous and previous["signature"] == signature
+        manual = previous["manual_tier"] if same and previous["details"] in ("", encoded) else ""
+        reference = data.get("reference", "")
+        reference_at = now if reference else 0
+        if not reference and same and previous["reference_at"] > now - product_quality.REFERENCE_TTL:
+            reference, reference_at = previous["reference"], previous["reference_at"]
+        conn.execute(
+            """INSERT OR REPLACE INTO product_quality
+               (product_id, supplier_id, signature, details, checked_at, reference, reference_at, manual_tier)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (key, offer["supplier_id"], signature, encoded, now, reference, reference_at, manual),
+        )
+        apply_product_quality([offer], category, conn)
+
+
+def validate_offer_quality(query_key, supplier_id, product_id, version, tier):
+    """Only allow updates to a real, current price listing the technician actually viewed."""
+    category = query_key.partition(":")[0]
+    allowed = QUALITY_META.get(category, QUALITY_META["default"])
+    if tier and tier not in allowed:
+        raise ValueError("Gamme invalide pour cette pièce.")
+    cutoff = time.time() - float(get_settings()["cache_ttl_hours"]) * 3600
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute("""SELECT * FROM price_cache WHERE supplier_id=? AND query_key=?
+                               AND raw_source!='demo' AND fetched_at>?""", (supplier_id, query_key, cutoff))
+        for row in rows:
+            offer = dict(row)
+            if category == "ecran":
+                offer["product_title"] = screen_offer_title(offer["product_title"], offer["product_url"], offer["sku"])
+            if product_quality.product_id(offer, category) != product_id:
+                continue
+            apply_product_quality([offer], category, conn)
+            if version != offer["quality_info"]["version"]:
+                break
+            signature = product_quality.listing_signature(offer)
+            conn.execute("DELETE FROM product_quality WHERE product_id=? AND signature!=?", (product_id, signature))
+            conn.execute("""INSERT INTO product_quality (product_id, supplier_id, signature, manual_tier)
+                            VALUES (?,?,?,?) ON CONFLICT(product_id) DO UPDATE SET manual_tier=excluded.manual_tier""",
+                         (product_id, supplier_id, signature, tier))
+            return
+    raise ValueError("Cette offre a changé ou a expiré. Relancez la recherche avant de la valider.")
+
+
 def get_cached_offers(
     query_key: str,
-    ttl_hours: float = 24.0,
+    ttl_hours: float = 1.0,
     db_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     cutoff = time.time() - ttl_hours * 3600.0
@@ -1304,7 +1433,7 @@ def get_cached_offers(
         rows = conn.execute(
             """
             SELECT * FROM price_cache
-            WHERE query_key = ? AND fetched_at >= ?
+            WHERE query_key = ? AND fetched_at > ?
             ORDER BY price_ht ASC
             """,
             (query_key, cutoff),
@@ -1313,7 +1442,10 @@ def get_cached_offers(
         for r in rows:
             d = dict(r)
             d["in_stock"] = bool(d["in_stock"])
+            if query_key.startswith("ecran:"):
+                d["product_title"] = screen_offer_title(d["product_title"], d["product_url"], d["sku"])
             out.append(d)
+        apply_product_quality(out, query_key.partition(":")[0], conn)
         return out
 
 
@@ -1322,20 +1454,36 @@ def store_supplier_offers(
     supplier_id: str,
     offers: list[dict[str, Any]],
     db_path: Path | None = None,
+    *,
+    demo: bool = False,
+    status: str = "empty",
+    session_epoch: int | None = None,
 ) -> None:
     now = time.time()
+    if offers:
+        demo = offers[0].get("raw_source") == "demo"
     with get_conn(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if session_epoch is not None:
+            row = conn.execute("SELECT session_epoch FROM suppliers WHERE id=?", (supplier_id,)).fetchone()
+            if not row or row[0] != session_epoch:
+                return
         conn.execute(
-            "DELETE FROM price_cache WHERE query_key = ? AND supplier_id = ?",
-            (query_key, supplier_id),
+            "DELETE FROM price_cache WHERE query_key=? AND supplier_id=? AND (raw_source='demo')=?",
+            (query_key, supplier_id, demo),
         )
+        conn.execute("DELETE FROM search_misses WHERE query_key=? AND supplier_id=? AND demo=?",
+                     (query_key, supplier_id, demo))
+        if not offers:
+            conn.execute("INSERT INTO search_misses VALUES (?, ?, ?, ?, ?, ?)",
+                         (query_key, supplier_id, demo, status, now, session_epoch or 0))
         for o in offers:
             conn.execute(
                 """
                 INSERT INTO price_cache
                     (query_key, supplier_id, supplier_name, product_title, product_url,
-                     sku, price_ht, in_stock, quality_tier, quality_label, raw_source, fetched_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     sku, price_ht, in_stock, quality_tier, quality_label, raw_source, fetched_at, quality_badge)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     query_key,
@@ -1350,12 +1498,14 @@ def store_supplier_offers(
                     o["quality_label"],
                     o.get("raw_source", "live"),
                     float(o.get("fetched_at", now)),
+                    o.get("quality_badge", ""),
                 ),
             )
 
 
 def clear_price_cache(db_path: Path | None = None) -> int:
     with get_conn(db_path) as conn:
+        conn.execute("DELETE FROM search_misses")
         cur = conn.execute("DELETE FROM price_cache")
         return cur.rowcount
 
@@ -1871,6 +2021,7 @@ def replace_catalog_items(
 ) -> int:
     now = time.time()
     with get_conn(db_path) as conn:
+        _invalidate_supplier_cache(conn, supplier_id)
         conn.execute("DELETE FROM catalog_items WHERE supplier_id = ?", (supplier_id,))
         for item in items:
             conn.execute(

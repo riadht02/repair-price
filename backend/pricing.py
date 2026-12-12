@@ -8,6 +8,59 @@ from typing import Any
 
 from backend.classifier import get_quality_meta
 from backend.ipad import IPAD_DISPLAY_PARTS
+from backend.product_quality import COMPATIBLE_ENTRY
+
+MIN_REPAIR_TTC = 40.0
+TIER_GAP_TTC = 5.0
+QUALITY_STEP = 0.20
+
+
+def _price_bound(amount: float, mode: str, *, up: bool) -> float:
+    """First allowed price at or above a floor, or last price below a ceiling."""
+    cents = round(amount * 100)
+    if mode == "none":
+        return cents / 100
+    step = {"nearest_5": 500, "ceil_5": 500, "end_9": 1000}.get(mode, 100)
+    offset = 900 if mode == "end_9" else 0
+    units = (cents - offset + (step - 1 if up else 0)) // step
+    return (units * step + offset) / 100
+
+
+def _set_price(item: dict[str, Any], price: float) -> None:
+    gross = round(price - item["cost_ttc"], 2)
+    net = round(gross - item["shipping_ttc"] - item["warranty_reserve_eur"], 2)
+    item.update(client_price_ttc=price, margin_ttc=gross, net_margin_ttc=net,
+                net_margin_pct=round(net / price * 100, 1) if price else 0.0)
+
+
+def finalize_tiers(tiers: list[dict[str, Any]]) -> None:
+    """Reconcile sorted quotes, preserving purchase medians, margin floors and rounding."""
+    priced = [t for t in tiers if t["quality_tier"] != "a_verifier"]
+    # First use any room above the cheaper grade's minimum. Only then raise the
+    # next grade if the gap still cannot be met. No supplier price is changed.
+    for i in range(len(priced) - 2, -1, -1):
+        tier = priced[i]
+        limit = priced[i + 1]["client_price_ttc"] - TIER_GAP_TTC
+        if tier["client_price_ttc"] > limit:
+            target = _price_bound(limit, tier["rounding_mode"], up=False)
+            _set_price(tier, max(tier["minimum_price_ttc"], target))
+    for i, tier in enumerate(priced):
+        if i:
+            floor = priced[i - 1]["client_price_ttc"] + TIER_GAP_TTC
+            if tier["client_price_ttc"] < floor:
+                _set_price(tier, _price_bound(floor, tier["rounding_mode"], up=True))
+        tier["price_adjustment_ttc"] = round(tier["client_price_ttc"] - tier["rule_price_ttc"], 2)
+        tier["tier_gap_ttc"] = TIER_GAP_TTC
+        tier["quality_weight"] = round(1 + QUALITY_STEP * (tier["rank"] - 1), 2)
+        tier["base_badge"] = tier["badge"]
+        tier["recommended"] = False
+
+    eligible = [t for t in priced if t["in_stock_count"] > 0 and not t.get("is_history_fallback")
+                and t["net_margin_ttc"] >= 0]
+    if len(eligible) >= 2:
+        # Lowest TTC per weighted quality unit wins. Prefer the better grade on a tie.
+        winner = min(eligible, key=lambda t: (round(t["client_price_ttc"] / t["quality_weight"], 6), -t["rank"]))
+        winner.update(recommended=True, badge="Recommandé")
 
 
 def apply_rounding(amount: float, mode: str) -> float:
@@ -85,8 +138,10 @@ def calculate_customer_price(
     min_floor = cost_ttc + float(rule.get("min_margin_eur", 0.0))
     pre_round = max(raw_client, min_floor)
 
-    client_price = apply_rounding(pre_round, str(rule.get("rounding_mode", "nearest_5")))
-    margin_ttc = round(client_price - cost_ttc, 2)
+    mode = str(rule.get("rounding_mode", "nearest_5"))
+    rule_price = apply_rounding(pre_round, mode)
+    minimum_price = _price_bound(max(MIN_REPAIR_TTC, min_floor), mode, up=True)
+    client_price = max(rule_price, minimum_price)
 
     ship_ht = max(0.0, float(shipping_fee_ht or 0.0))
     shipping_ttc = round(ship_ht * (1.0 + tva_rate / 100.0), 2) if ship_ht > 0 else 0.0
@@ -95,24 +150,21 @@ def calculate_customer_price(
     eff_reserve_pct = raw_pct if part_category == "ecran" or part_category in IPAD_DISPLAY_PARTS else round(raw_pct * 0.5, 2)
     warranty_reserve_eur = round(cost_ttc * (eff_reserve_pct / 100.0), 2) if eff_reserve_pct > 0 else 0.0
 
-    net_margin_ttc = round(margin_ttc - shipping_ttc - warranty_reserve_eur, 2)
-    net_margin_pct = round((net_margin_ttc / client_price) * 100.0, 1) if client_price > 0 else 0.0
-
-    return {
+    result = {
         "supplier_ht": round(supplier_ht, 2),
         "cost_ttc": cost_ttc,
-        "client_price_ttc": client_price,
-        "margin_ttc": margin_ttc,
+        "rule_price_ttc": rule_price,
+        "minimum_price_ttc": minimum_price,
         "shipping_ttc": shipping_ttc,
         "warranty_reserve_eur": warranty_reserve_eur,
         "warranty_reserve_pct": eff_reserve_pct,
-        "net_margin_ttc": net_margin_ttc,
-        "net_margin_pct": net_margin_pct,
         "tva_rate": tva_rate if rule.get("apply_tva", True) else 0.0,
         "rule_id": rule.get("id"),
         "rule_label": rule.get("label", "Règle par défaut"),
-        "rounding_mode": rule.get("rounding_mode", "nearest_5"),
+        "rounding_mode": mode,
     }
+    _set_price(result, client_price)
+    return result
 
 
 def compute_price_trend(
@@ -163,6 +215,7 @@ def aggregate_tiers(
         classify_part_brand,
         extract_part_metadata,
         extract_part_specs,
+        has_compatible_frame,
         is_plausible_part_price,
     )
 
@@ -178,6 +231,11 @@ def aggregate_tiers(
             str(offer.get("product_url") or ""),
         )
         p_specs = extract_part_specs(title_str)
+        frame = offer.get("quality_info", {}).get("facts", {}).get("frame") == "compatible"
+        if frame and not has_compatible_frame(title_str):
+            p_specs = " · ".join(filter(None, (p_specs, "Châssis compatible")))
+        if part_category == "ecran" and offer["quality_tier"] == "original" and (frame or has_compatible_frame(title_str)):
+            brand_label, brand_known = "Dalle d’origine", True
         offer = {
             **offer,
             "part_brand": brand_label,
@@ -230,6 +288,21 @@ def aggregate_tiers(
             warranty_reserve_pct=warranty_reserve_pct,
         )
         meta = get_quality_meta(part_category, tier_key)
+        if part_category == "ecran" and tier_key == "premier_prix" and any(
+            o.get("quality_info", {}).get("unspecified_panel") for o in sorted_offers
+        ):
+            meta = {**meta, **COMPATIBLE_ENTRY}
+        if part_category == "ecran" and tier_key == "original" and any(
+            has_compatible_frame(o["product_title"]) or o.get("quality_info", {}).get("facts", {}).get("frame") == "compatible"
+            for o in sorted_offers
+        ):
+            meta = {
+                **meta,
+                "label": "Écran avec dalle d’origine neuve",
+                "short": "Dalle d’origine neuve",
+                "badge": "Dalle d’origine",
+                "description": "Dalle d’origine neuve. Certaines offres incluent un châssis compatible.",
+            }
         in_stock_count = sum(1 for o in sorted_offers if o.get("in_stock", True))
 
         # Build deduplicated brand summary for quick display directly on the tier card
@@ -259,6 +332,9 @@ def aggregate_tiers(
                 "min_supplier_ht": min_ht,
                 "max_supplier_ht": max_ht,
                 "cost_ttc": calc["cost_ttc"],
+                "minimum_price_ttc": calc["minimum_price_ttc"],
+                "rounding_mode": calc["rounding_mode"],
+                "rule_price_ttc": calc["rule_price_ttc"],
                 "client_price_ttc": calc["client_price_ttc"],
                 "margin_ttc": calc["margin_ttc"],
                 "shipping_ttc": calc["shipping_ttc"],
@@ -277,4 +353,5 @@ def aggregate_tiers(
         )
 
     tiers_out.sort(key=lambda t: (int(t["rank"]), float(t["client_price_ttc"])))
+    finalize_tiers(tiers_out)
     return tiers_out
