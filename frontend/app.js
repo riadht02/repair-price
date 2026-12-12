@@ -16,7 +16,7 @@ const state = {
   settings: {},
   modalSupplier: null,
   historyRange: "3M",
-  historyMetric: "ht",
+  historyMetric: "ttc",
   lastHistoryData: null,
   currentVisual: null,
   pendingUploadSide: "front",
@@ -734,7 +734,7 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
         rawOffers.push({
           ...o,
           _tierLabel: t.short_label || t.label,
-          _tierMedianHt: Number(t.median_supplier_ht || 0),
+          _tierMedianTtc: Number(t.median_supplier_ttc || 0),
         });
       });
     });
@@ -742,7 +742,7 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
     rawOffers = (activeTier.offers || []).map((o) => ({
       ...o,
       _tierLabel: activeTier.short_label || activeTier.label,
-      _tierMedianHt: Number(activeTier.median_supplier_ht || 0),
+      _tierMedianTtc: Number(activeTier.median_supplier_ttc || 0),
     }));
   }
 
@@ -777,13 +777,15 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
 
   // KPI strip for selected tier (or summary across all tiers)
   let metricsHtml = "";
-  if (activeTier?.quality_tier === "a_verifier") {
+  if (activeTier?.unavailable) {
+    metricsHtml = '<span class="pill pill-amber">Gamme en rupture · hors devis</span>';
+  } else if (activeTier?.quality_tier === "a_verifier") {
     metricsHtml = '<span class="pill pill-amber">Qualité non confirmée · hors devis</span>';
   } else if (activeTier) {
     const rangeTxt =
-      activeTier.min_supplier_ht === activeTier.max_supplier_ht
-        ? fmtEurExact(activeTier.min_supplier_ht)
-        : `${fmtEurExact(activeTier.min_supplier_ht)}–${fmtEurExact(activeTier.max_supplier_ht)}`;
+      activeTier.min_supplier_ttc === activeTier.max_supplier_ttc
+        ? fmtEurExact(activeTier.min_supplier_ttc)
+        : `${fmtEurExact(activeTier.min_supplier_ttc)}–${fmtEurExact(activeTier.max_supplier_ttc)}`;
     const netMargin =
       activeTier.net_margin_ttc !== undefined
         ? Number(activeTier.net_margin_ttc)
@@ -796,9 +798,9 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
 
     metricsHtml = `
       <div class="inspector-kpis">
-        <span class="ikpi"><span class="ikpi-k">Médian HT</span><span class="ikpi-v mono">${fmtEurExact(activeTier.median_supplier_ht)}</span></span>
-        <span class="ikpi"><span class="ikpi-k">Plage HT</span><span class="ikpi-v mono">${rangeTxt}</span></span>
-        <span class="ikpi"><span class="ikpi-k">Achat TTC</span><span class="ikpi-v mono">${fmtEurExact(activeTier.cost_ttc)}</span></span>
+        <span class="ikpi"><span class="ikpi-k">Médian TTC</span><span class="ikpi-v mono">${fmtEurExact(activeTier.median_supplier_ttc)}</span></span>
+        <span class="ikpi"><span class="ikpi-k">Plage TTC</span><span class="ikpi-v mono">${rangeTxt}</span></span>
+        ${activeTier.in_stock_supplier_count ? `<span class="ikpi">En stock chez ${activeTier.in_stock_supplier_count} fourn.</span>` : ""}
         <span class="ikpi"><span class="ikpi-k">Marge brute</span><span class="ikpi-v mono">+${fmtEurExact(activeTier.margin_ttc)}</span></span>
         <span class="ikpi"><span class="ikpi-k">Port / SAV</span><span class="ikpi-v mono">−${fmtEurExact(shipTtc)} / −${fmtEurExact(savEur)} (${savPct}%)</span></span>
         <span class="ikpi net ${netCls}" title="Marge nette réelle après port TTC et provision casse/SAV">
@@ -829,23 +831,19 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
   filtered.sort((a, b) => {
     if (state.offerSort === "stock_first") {
       if (Boolean(a.in_stock) !== Boolean(b.in_stock)) return a.in_stock ? -1 : 1;
-      return Number(a.price_ht || 0) - Number(b.price_ht || 0);
+      return Number(a.price_ttc || 0) - Number(b.price_ttc || 0);
     }
     if (state.offerSort === "supplier") {
       const cmp = String(a.supplier_name || "").localeCompare(String(b.supplier_name || ""), "fr");
-      return cmp !== 0 ? cmp : Number(a.price_ht || 0) - Number(b.price_ht || 0);
+      return cmp !== 0 ? cmp : Number(a.price_ttc || 0) - Number(b.price_ttc || 0);
     }
-    return Number(a.price_ht || 0) - Number(b.price_ht || 0);
+    return Number(a.price_ttc || 0) - Number(b.price_ttc || 0);
   });
 
   // Lowest in-stock price for "Meilleur prix" highlight
   const verifiedOffers = rawOffers.filter(canQuote);
-  const inStockPrices = verifiedOffers.filter((o) => o.in_stock).map((o) => Number(o.price_ht || Infinity));
-  const bestInStockHt = inStockPrices.length
-    ? Math.min(...inStockPrices)
-    : verifiedOffers.length
-    ? Math.min(...verifiedOffers.map((o) => Number(o.price_ht || Infinity)))
-    : Infinity;
+  const inStockPrices = verifiedOffers.filter((o) => o.in_stock).map((o) => Number(o.price_ttc || Infinity));
+  const bestInStockTtc = Math.min(...inStockPrices);
 
   const isFallbackTier = Boolean(fromHistoryFallback || (activeTier && activeTier.is_history_fallback));
 
@@ -855,7 +853,7 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
       <div class="inspector-history-box">
         <div>
           <strong>Tarif issu de l'historique local (${esc(formatDayFr(activeTier.recorded_day))})</strong> — aucune offre fournisseur en direct n'est disponible pour cette gamme.
-          Médian enregistré : <strong class="mono">${fmtEurExact(activeTier.median_supplier_ht)} HT</strong> (${activeTier.supplier_count} fourn.).
+          Médian enregistré : <strong class="mono">${fmtEurExact(activeTier.median_supplier_ttc)} TTC</strong> (${activeTier.supplier_count} fourn.).
         </div>
         <button type="button" class="btn btn-sm btn-primary" id="inspectorRefreshLiveBtn">↻ Relancer en direct</button>
       </div>
@@ -871,16 +869,16 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
     const rowsHtml = filtered
       .map((o, index) => {
         const href = getOfferUrl(o);
-        const priceHt = Number(o.price_ht || 0);
-        const isBest = canQuote(o) && Math.abs(priceHt - bestInStockHt) < 0.005 && (o.in_stock || inStockPrices.length === 0);
-        const medianHt = canQuote(o) ? Number(o._tierMedianHt || 0) : 0;
-        const deltaHt = medianHt > 0 ? priceHt - medianHt : 0;
+        const priceTtc = Number(o.price_ttc || 0);
+        const isBest = canQuote(o) && Math.abs(priceTtc - bestInStockTtc) < 0.005 && o.in_stock;
+        const medianTtc = canQuote(o) ? Number(o._tierMedianTtc || 0) : 0;
+        const deltaTtc = medianTtc > 0 ? priceTtc - medianTtc : 0;
         let deltaHtml = "";
-        if (medianHt > 0) {
-          if (deltaHt <= -0.05) {
-            deltaHtml = `<span class="delta-median cheaper">${fmtEurExact(deltaHt)} vs méd.</span>`;
-          } else if (deltaHt >= 0.05) {
-            deltaHtml = `<span class="delta-median pricier">+${fmtEurExact(deltaHt)} vs méd.</span>`;
+        if (medianTtc > 0) {
+          if (deltaTtc <= -0.05) {
+            deltaHtml = `<span class="delta-median cheaper">${fmtEurExact(deltaTtc)} vs méd.</span>`;
+          } else if (deltaTtc >= 0.05) {
+            deltaHtml = `<span class="delta-median pricier">+${fmtEurExact(deltaTtc)} vs méd.</span>`;
           } else {
             deltaHtml = `<span class="delta-median same">= médian</span>`;
           }
@@ -923,6 +921,7 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
               <div class="title-cell">
                 ${tierTag}
                 <span class="offer-title-lg">${esc(o.product_title)}</span>
+                ${o.matched_ref ? `<span class="pill pill-neutral">Trouvé par référence ${esc(o.matched_ref)}</span>` : ""}
                 ${o.quality_info ? `<button type="button" class="quality-link" data-quality-index="${index}">
                   ${o.quality_info.manual ? "Validé en atelier" : esc(o.quality_info.source)} · Pourquoi ce classement ?
                 </button>` : ""}
@@ -930,7 +929,7 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
             </td>
             <td class="col-price">
               <div class="price-cell-wrap">
-                <span class="price-ht-lg mono">${fmtEurExact(priceHt)} HT</span>
+                <span class="price-ht-lg mono">${fmtEurExact(priceTtc)} TTC</span>
                 <span class="price-sub-badges">
                   ${isBest ? `<span class="best-price-pill">Meilleur prix</span>` : ""}
                   ${deltaHtml}
@@ -953,7 +952,7 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
               <th>Fournisseur</th>
               <th>Marque &amp; Specs</th>
               <th>Désignation produit</th>
-              <th class="col-price">Prix achat HT</th>
+              <th class="col-price">Prix achat TTC</th>
               <th class="col-action">Lien</th>
             </tr>
           </thead>
@@ -975,7 +974,7 @@ function renderTierInspector(tiers, { fromHistoryFallback = false } = {}) {
           ${state.offerFilterInStock ? "✓ En stock uniquement" : "En stock uniquement"}
         </button>
         <select id="offerSortSelect" class="mode-select" style="min-height:30px; padding:4px 26px 4px 10px; font-size:12px;" aria-label="Trier les offres">
-          <option value="price_asc" ${state.offerSort === "price_asc" ? "selected" : ""}>Prix HT ↑</option>
+          <option value="price_asc" ${state.offerSort === "price_asc" ? "selected" : ""}>Prix TTC ↑</option>
           <option value="stock_first" ${state.offerSort === "stock_first" ? "selected" : ""}>En stock d'abord</option>
           <option value="supplier" ${state.offerSort === "supplier" ? "selected" : ""}>Fournisseur A–Z</option>
         </select>
@@ -1119,7 +1118,7 @@ function overrideTierPrice(qualityTier, newPriceTtc) {
 }
 
 function canQuote(item) {
-  return item.quality_tier !== "a_verifier";
+  return item.quality_tier !== "a_verifier" && !item.unavailable;
 }
 
 function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } = {}) {
@@ -1141,9 +1140,9 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
         .map((tier, idx) => {
           if (!canQuote(tier)) {
             const active = !state.inspectorShowAll && tier.quality_tier === state.selectedTierKey;
-            return `<article class="tier-card tech-only ${active ? "is-selected" : ""}" data-select-tier="a_verifier">
+            return `<article class="tier-card tech-only ${active ? "is-selected" : ""}" data-select-tier="${esc(tier.quality_tier)}">
               <h2 class="tier-title">${esc(tier.short_label)}</h2>
-              <p>${esc(tier.description)}</p>
+              <p>${tier.unavailable ? "Aucune offre en stock" : esc(tier.description)}</p>
               <div><span class="pill pill-amber">Hors devis</span> · Voir les offres (${tier.offer_count}) →</div>
             </article>`;
           }
@@ -1153,10 +1152,10 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
           const prev = state.lastTierPrices[tier.quality_tier];
           const changed =
             prev !== undefined &&
-            (prev.client !== tier.client_price_ttc || prev.median !== tier.median_supplier_ht);
+            (prev.client !== tier.client_price_ttc || prev.median !== tier.median_supplier_ttc);
           state.lastTierPrices[tier.quality_tier] = {
             client: tier.client_price_ttc,
-            median: tier.median_supplier_ht,
+            median: tier.median_supplier_ttc,
           };
 
           const isRecommended = tier.recommended;
@@ -1177,13 +1176,13 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
 
           const trend = tier.price_trend;
           let trendHtml = "";
-          if (trend && trend.baseline_ht > 0) {
+          if (trend && trend.baseline_ttc > 0) {
             const sign = trend.delta_pct > 0 ? "+" : "";
             const pctStr = `${sign}${Number(trend.delta_pct).toFixed(0)} %`;
             if (trend.direction === "down") {
-              trendHtml = `<span class="price-trend-badge down tech-only" title="Baisse par rapport au ${esc(formatDayFr(trend.baseline_day))} (${fmtEurExact(trend.baseline_ht)} HT)">▼ ${pctStr}</span>`;
+              trendHtml = `<span class="price-trend-badge down tech-only" title="Baisse par rapport au ${esc(formatDayFr(trend.baseline_day))} (${fmtEurExact(trend.baseline_ttc)} TTC)">▼ ${pctStr}</span>`;
             } else if (trend.direction === "up") {
-              trendHtml = `<span class="price-trend-badge up tech-only" title="Hausse par rapport au ${esc(formatDayFr(trend.baseline_day))} (${fmtEurExact(trend.baseline_ht)} HT)">▲ ${pctStr}</span>`;
+              trendHtml = `<span class="price-trend-badge up tech-only" title="Hausse par rapport au ${esc(formatDayFr(trend.baseline_day))} (${fmtEurExact(trend.baseline_ttc)} TTC)">▲ ${pctStr}</span>`;
             }
           }
 
@@ -1237,7 +1236,7 @@ function renderTiers(tiers, { fromCache = false, fromHistoryFallback = false } =
                   <span class="tier-net-pill ${netCls} mono" title="Marge nette réelle après port TTC et provision SAV">
                     ${netMargin >= 0 ? "+" : ""}${fmtEurExact(netMargin)} · ${netPct.toFixed(0)} %${netWarn}
                   </span>
-                  <span class="tier-ht-sub mono">Méd. ${fmtEurExact(tier.median_supplier_ht)} HT</span>
+                  <span class="tier-ht-sub mono">Méd. ${fmtEurExact(tier.median_supplier_ttc)} TTC</span>
                 </div>
               </div>
 
@@ -1680,7 +1679,7 @@ function renderRepairCart() {
                   </button>
                 </div>
                 <div class="cart-item-sub tech-only" data-cart-sub="${idx}">
-                  ${it.is_custom ? "Ligne libre atelier" : `Médian HT ${fmtEurExact(it.median_ht)} · Achat TTC ${fmtEurExact(it.cost_ttc)}`}
+                  ${it.is_custom ? "Ligne libre atelier" : `Achat médian TTC ${fmtEurExact(it.cost_ttc)}`}
                   · Marge ligne <strong class="mono">${lineMargin >= 0 ? "+" : ""}${fmtEurExact(lineMargin)}</strong>
                 </div>
               </div>
@@ -1747,7 +1746,7 @@ function renderRepairCart() {
       const lineMargin = Math.round((item.client_price_ttc - Number(item.cost_ttc || 0)) * 100) / 100;
       const subEl = $(`[data-cart-sub="${idx}"]`);
       if (subEl) {
-        subEl.innerHTML = `${item.is_custom ? "Ligne libre atelier" : `Médian HT ${fmtEurExact(item.median_ht)} · Achat TTC ${fmtEurExact(item.cost_ttc)}`} · Marge ligne <strong class="mono">${lineMargin >= 0 ? "+" : ""}${fmtEurExact(lineMargin)}</strong>`;
+        subEl.innerHTML = `${item.is_custom ? "Ligne libre atelier" : `Achat médian TTC ${fmtEurExact(item.cost_ttc)}`} · Marge ligne <strong class="mono">${lineMargin >= 0 ? "+" : ""}${fmtEurExact(lineMargin)}</strong>`;
       }
       saveCartToStorage();
       updateCartTotalsAndDock();
@@ -2373,7 +2372,7 @@ function renderPriceHistoryChart(data) {
   panel.style.display = state.historyChartOpen ? "flex" : "none";
   if (!state.historyChartOpen) return;
   const isClient = state.historyMetric === "client";
-  const metricName = isClient ? "Prix Client TTC" : "Prix Médian HT";
+  const metricName = isClient ? "Prix Client TTC" : "Prix Médian TTC";
   const rangeLabel = state.historyRange === "1M" ? "1 mois" : state.historyRange === "1Y" ? "1 an" : "3 mois";
   $("#priceHistoryTitle").textContent = `Évolution ${metricName} (${rangeLabel})`;
 
@@ -2389,9 +2388,9 @@ function renderPriceHistoryChart(data) {
   summaryEl.innerHTML = data.series
     .map((s, idx) => {
       const color = colorForSeries(s.quality_tier, idx);
-      const latest = isClient ? s.latest_client : s.latest_ht;
-      const delta = isClient ? s.delta_client : s.delta_ht;
-      const deltaPct = isClient ? s.delta_client_pct : s.delta_pct;
+      const latest = isClient ? s.latest_client : s.latest_ttc;
+      const delta = isClient ? s.delta_client : s.delta_ttc;
+      const deltaPct = isClient ? s.delta_client_pct : s.delta_ttc_pct;
       const dir = delta < -0.01 ? "down" : delta > 0.01 ? "up" : "flat";
       const sign = delta > 0 ? "+" : "";
       const deltaTxt =
@@ -2416,7 +2415,7 @@ function renderPriceHistoryChart(data) {
   for (const s of data.series) {
     for (const pt of s.points) {
       allDaysSet.add(pt.day);
-      const v = isClient ? pt.client_price_ttc : pt.median_ht;
+      const v = isClient ? pt.client_price_ttc : pt.median_ttc;
       if (v < minVal) minVal = v;
       if (v > maxVal) maxVal = v;
     }
@@ -2496,7 +2495,7 @@ function renderPriceHistoryChart(data) {
   data.series.forEach((s, sIdx) => {
     const color = colorForSeries(s.quality_tier, sIdx);
     const coords = s.points.map((pt) => {
-      const val = isClient ? pt.client_price_ttc : pt.median_ht;
+      const val = isClient ? pt.client_price_ttc : pt.median_ttc;
       return {
         x: dayToX(pt.day),
         y: valToY(val),
@@ -2552,7 +2551,7 @@ function renderPriceHistoryChart(data) {
       const p = info.pt;
       tooltip.innerHTML = `
         <div><strong>${esc(info.label)}</strong> · ${esc(formatDayFr(p.day))}</div>
-        <div>Médian HT : <span class="mono">${fmtEurExact(p.median_ht)}</span> <span style="opacity:0.75;">(${fmtEurExact(p.min_ht)}–${fmtEurExact(p.max_ht)})</span></div>
+        <div>Médian TTC : <span class="mono">${fmtEurExact(p.median_ttc)}</span> <span style="opacity:0.75;">(${fmtEurExact(p.min_ttc)}–${fmtEurExact(p.max_ttc)})</span></div>
         <div>Prix Client TTC : <span class="mono"><strong>${fmtEur(p.client_price_ttc)}</strong></span></div>
         <div style="opacity:0.8;">${p.supplier_count} fourn. · ${p.offer_count} offre${p.offer_count > 1 ? "s" : ""}</div>
       `;
@@ -2845,7 +2844,7 @@ function renderSuppliers() {
             ${latencyPill}
           </div>
           ${diagLine}
-          <p class="supplier-card-notes">${esc(s.notes || s.search_url)}</p>
+          <p class="supplier-card-notes">${esc(supplierNotes(s))}</p>
           <div class="supplier-card-actions">
             <button type="button" class="btn btn-sm ${active || disabled ? "" : "btn-primary"}" data-connect-sup="${esc(s.id)}">
               ${s.session_state === "paused" || !s.requires_auth || active ? "Gérer" : "Se connecter"}
@@ -3029,16 +3028,27 @@ const ROUNDING_LABELS = {
   none: "Exact",
 };
 
+function supplierNotes(supplier) {
+  return String(supplier.notes || supplier.search_url || "")
+    .replace("convertis automatiquement en HT pour la médiane.", "utilisés directement pour la médiane TTC.")
+    .replace(", convertis automatiquement en HT si activé.", ".");
+}
+
+function ruleDisplayName(label) {
+  // The two original screen rule names included a fixed HT bracket.
+  // Show the actual TTC bracket in its own column and preserve custom labels.
+  return String(label || "").replace(/^(Écran — (?:Original \/ Service Pack|Haut de gamme)) \((?:0 – |>\s*)180 € HT\)$/, "$1");
+}
+
 function renderPricingRules() {
   $("#rulesTableBody").innerHTML = state.rules
     .map(
       (r) => `
       <tr>
-        <td><strong>${esc(r.label)}</strong></td>
+        <td><strong>${esc(ruleDisplayName(r.label))}</strong></td>
         <td><span class="pill pill-neutral">${esc(r.part_category)}</span></td>
         <td><span class="pill pill-accent">${esc(r.quality_tier)}</span></td>
-        <td class="mono">${fmtEur(r.min_ht)} – ${r.max_ht >= 9000 ? "∞" : fmtEur(r.max_ht)}</td>
-        <td>${r.apply_tva ? "Oui" : "Non"}</td>
+        <td class="mono">${fmtEurExact(bracketTtc(r.min_ht))} – ${r.max_ht >= 9000 ? "∞" : fmtEurExact(bracketTtc(r.max_ht))}</td>
         <td class="mono">×${Number(r.multiplier).toFixed(2)}</td>
         <td class="mono">+${fmtEur(r.fixed_labor)}</td>
         <td>${ROUNDING_LABELS[r.rounding_mode] || r.rounding_mode}</td>
@@ -3072,30 +3082,38 @@ function renderPricingRules() {
   });
 }
 
+// Legacy rules persist their brackets in HT. The editor and simulator use TTC.
+function vatFactor() {
+  return 1 + Number(state.settings?.tva_rate ?? 20) / 100;
+}
+
+function bracketTtc(ht) {
+  return Math.round((ht * vatFactor() + Number.EPSILON) * 100) / 100;
+}
+
 function openRuleModal(rule = null) {
   $("#ruleModalTitle").textContent = rule ? "Modifier la règle" : "Nouvelle règle de tarification";
   $("#ruleIdInput").value = rule ? rule.id : "";
-  $("#ruleLabelInput").value = rule ? rule.label : "";
+  $("#ruleLabelInput").value = rule ? ruleDisplayName(rule.label) : "";
   $("#ruleCatInput").value = rule ? rule.part_category : "ecran";
   $("#ruleQualityInput").value = rule ? rule.quality_tier : "all";
-  $("#ruleMinHtInput").value = rule ? rule.min_ht : 0;
-  $("#ruleMaxHtInput").value = rule ? rule.max_ht : 9999;
+  $("#ruleMinTtcInput").value = rule ? bracketTtc(rule.min_ht) : 0;
+  $("#ruleMaxTtcInput").value = bracketTtc(rule ? rule.max_ht : 9999);
   $("#ruleMultiplierInput").value = rule ? rule.multiplier : 1.0;
   $("#ruleLaborInput").value = rule ? rule.fixed_labor : 30;
   $("#ruleMinMarginInput").value = rule ? rule.min_margin_eur : 20;
   $("#ruleRoundingInput").value = rule ? rule.rounding_mode : "nearest_5";
-  $("#ruleApplyTvaInput").value = rule ? (rule.apply_tva ? "1" : "0") : "1";
   $("#ruleModalBackdrop").classList.add("open");
 }
 
 async function runSimulator() {
-  const ht = parseFloat($("#simPriceHt").value);
-  if (!ht || ht <= 0) return;
+  const ttc = parseFloat($("#simPriceTtc").value);
+  if (!ttc || ttc <= 0) return;
   try {
     const res = await api("/api/pricing/simulate", {
       method: "POST",
       body: JSON.stringify({
-        supplier_ht: ht,
+        supplier_ttc: ttc,
         part_category: $("#simPartCat").value,
         quality_tier: $("#simQuality").value,
       }),
@@ -3103,10 +3121,6 @@ async function runSimulator() {
     const netVal = res.net_margin_ttc !== undefined ? res.net_margin_ttc : res.margin_ttc;
     const netColor = netVal < 15 ? "color:var(--amber);" : "color:var(--green);";
     $("#simOutput").innerHTML = `
-      <div class="metric-cell">
-        <span class="metric-k">Fournisseur HT</span>
-        <span class="metric-v mono">${fmtEurExact(res.supplier_ht)}</span>
-      </div>
       <div class="metric-cell">
         <span class="metric-k">Achat TTC (${res.tva_rate}%)</span>
         <span class="metric-v mono">${fmtEurExact(res.cost_ttc)}</span>
@@ -3125,7 +3139,7 @@ async function runSimulator() {
       </div>
       <div class="metric-cell" style="grid-column: 1 / -1;">
         <span class="metric-k">Règle appliquée · Déductions réelles</span>
-        <span class="metric-v" style="font-size:12.5px;">${esc(res.rule_label)} · Port −${fmtEurExact(res.shipping_ttc || 0)} · SAV (${res.warranty_reserve_pct || 0}%) −${fmtEurExact(res.warranty_reserve_eur || 0)}</span>
+        <span class="metric-v" style="font-size:12.5px;">${esc(ruleDisplayName(res.rule_label))} · Port −${fmtEurExact(res.shipping_ttc || 0)} · SAV (${res.warranty_reserve_pct || 0}%) −${fmtEurExact(res.warranty_reserve_eur || 0)}</span>
       </div>
     `;
   } catch (err) {
@@ -3763,6 +3777,7 @@ function wireEvents() {
       }
       toast("Paramètres enregistrés", "ok");
       await loadSettings();
+      renderPricingRules();
       runSimulator();
     } catch (err) {
       toast(err.message, "err");
@@ -3851,7 +3866,7 @@ function wireEvents() {
   $("#clearCartBtn")?.addEventListener("click", clearCart);
   window.addEventListener("beforeprint", renderPrintQuoteSheet);
 
-  ["#simPriceHt", "#simPartCat", "#simQuality"].forEach((id) => {
+  ["#simPriceTtc", "#simPartCat", "#simQuality"].forEach((id) => {
     $(id).addEventListener("input", runSimulator);
     $(id).addEventListener("change", runSimulator);
   });
@@ -3868,13 +3883,13 @@ function wireEvents() {
       label: $("#ruleLabelInput").value.trim(),
       part_category: $("#ruleCatInput").value,
       quality_tier: $("#ruleQualityInput").value,
-      min_ht: parseFloat($("#ruleMinHtInput").value) || 0,
-      max_ht: parseFloat($("#ruleMaxHtInput").value) || 9999,
+      min_ht: parseFloat($("#ruleMinTtcInput").value) / vatFactor() || 0,
+      max_ht: parseFloat($("#ruleMaxTtcInput").value) / vatFactor() || 9999,
       multiplier: parseFloat($("#ruleMultiplierInput").value) || 1.0,
       fixed_labor: parseFloat($("#ruleLaborInput").value) || 0,
       min_margin_eur: parseFloat($("#ruleMinMarginInput").value) || 0,
       rounding_mode: $("#ruleRoundingInput").value,
-      apply_tva: $("#ruleApplyTvaInput").value === "1",
+      apply_tva: true,
     };
     try {
       if (id) {
@@ -3921,7 +3936,7 @@ function wireEvents() {
     }
   });
 
-  // Price history chart controls (1M / 3M / 1An & Médian HT ↔ Prix Client TTC)
+  // Price history chart controls (1M / 3M / 1An & Médian TTC ↔ Prix Client TTC)
   $$("[data-history-range]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.historyRange = btn.dataset.historyRange || "3M";
@@ -3933,7 +3948,7 @@ function wireEvents() {
 
   $$("[data-history-metric]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.historyMetric = btn.dataset.historyMetric || "ht";
+      state.historyMetric = btn.dataset.historyMetric || "ttc";
       if (state.lastHistoryData) {
         renderPriceHistoryChart(state.lastHistoryData);
       }
@@ -4560,6 +4575,7 @@ function renderMultiPartGrid() {
       } else {
         bodyHtml = `<div class="mp-tiers-list">${tiers
           .map((t) => {
+            if (t.unavailable) return `<div class="mp-tier-row tech-only">${esc(t.short_label)} · rupture · hors devis</div>`;
             if (!canQuote(t)) return '<div class="mp-tier-row tech-only">Qualité à vérifier · hors devis</div>';
             const isRec = t.recommended;
             const badgeCls =
@@ -4583,7 +4599,7 @@ function renderMultiPartGrid() {
                     <span class="pill ${badgeCls}" style="font-size:10px; padding:1px 6px;">${esc(t.badge)}</span>
                   </div>
                   <div class="mp-tier-margin tech-only ${lowCls}">
-                    Net : ${netVal >= 0 ? "+" : ""}${fmtEurExact(netVal)} · Méd. HT ${fmtEurExact(t.median_supplier_ht)}
+                    Net : ${netVal >= 0 ? "+" : ""}${fmtEurExact(netVal)} · Méd. TTC ${fmtEurExact(t.median_supplier_ttc)}
                   </div>
                 </div>
                 <div class="mp-tier-right">

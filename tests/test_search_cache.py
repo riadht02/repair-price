@@ -95,6 +95,56 @@ class SearchCacheTests(unittest.IsolatedAsyncioTestCase):
         await self.run_query(query)
         self.assertEqual(len(self.calls), 5)
 
+    async def test_negative_cache_per_source(self):
+        await self.run_query()
+        for status, ttl in [("error", 120), ("timeout", 120), ("empty", 900)]:
+            for age, expected in [(ttl - 5, True), (ttl + 1, False)]:
+                with db.get_conn() as conn:
+                    conn.execute("UPDATE search_misses SET checked_at=?, status=?", (time.time() - age, status))
+                calls = len(self.calls)
+                self.assertEqual((await self.run_query())["from_cache"], expected)
+                self.assertEqual(self.calls[calls:], [] if expected else [("pieces2mobile", False)])
+
+    async def test_cross_supplier_reference_live_then_cache(self):
+        calls = []
+        ref = "5600140036600"
+        query = "écran Redmi Note 17 Pro 5G"
+        async def fake(shop, parsed, **kwargs):
+            sid = shop["id"]
+            calls.append((sid, parsed.lookup_ref))
+            offers = []
+            if sid == "utopya" or parsed.lookup_ref == ref:
+                title = "Écran Original Redmi Note 17 Pro" + (" 5G " if sid == "utopya" else " ") + ref
+                offers.append(dict(product_title=title, supplier_id=sid, supplier_name=shop["name"], price_ht=80,
+                                   price_ttc=96, quality_tier="original", quality_label="Original",
+                                   raw_source="live", matched_ref=parsed.lookup_ref))
+            return connector.SupplierFetchResult(sid, shop["name"], "ok" if offers else "empty", "", 0, "live", offers)
+
+        with patch("backend.search_engine.fetch_supplier_offers", fake):
+            first, second = await asyncio.gather(self.run_query(query), self.run_query(query))
+            self.assertEqual((first["total_offers"], second["total_offers"]), (2, 2))
+            again = await self.run_query(query)
+            self.assertTrue(again["from_cache"])
+            self.assertEqual(again["total_offers"], 2)
+            self.assertEqual(again["tiers"][0]["median_supplier_ttc"], 96)
+            self.assertCountEqual(calls, [("utopya", ""), ("pieces2mobile", ""), ("pieces2mobile", ref)])
+
+    def test_shorter_query_and_exact_reference_safeguards(self):
+        from backend.classifier import title_matches_query
+        p = parse_query("écran Redmi Note 17 Pro 5G")
+        shop = db.get_supplier("pieces2mobile")
+        full, short = connector.build_candidate_urls(shop, p)
+        self.assertTrue(full.endswith("ecran+redmi+note+17+pro+5g"))
+        self.assertTrue(short.endswith("redmi+note+17+pro"))
+        ref = "5600140036600"
+        self.assertFalse(title_matches_query("Écran Redmi Note 17 Pro " + ref, p))
+        p.lookup_ref = ref
+        self.assertEqual(connector.build_candidate_urls(shop, p), [full.split("=")[0] + "=" + ref])
+        self.assertTrue(title_matches_query("Écran Redmi Note 17 Pro " + ref, p))
+        for title in ("Écran Redmi Note 17 Pro Max 5G " + ref, "Écran Redmi Note 17 Pro 4G " + ref,
+                      "Écran Redmi Note 17 Pro 5G 5600120036600", "Verre trempé Redmi Note 17 Pro 5G " + ref):
+            self.assertFalse(title_matches_query(title, p), title)
+
     async def test_detail_budget_and_same_site_only(self):
         shop = db.get_supplier("pieces2mobile")
         parsed = parse_query("écran iPhone 15 Pro Max")

@@ -455,6 +455,7 @@ class ParsedQuery:
     ipad_model: IpadModel | None = None
     ipad_code: str = ""
     query_issue: str = ""
+    lookup_ref: str = ""
 
     @property
     def supplier_model(self) -> str:
@@ -642,10 +643,26 @@ def _ipad_display_part(title: str, model: IpadModel) -> str:
     return ""
 
 
-def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
+# Only manufacturer part numbers can be shared across shops. Never send
+# arbitrary SKUs, barcodes, supplier URLs or account-specific data.
+_OEM_REF = re.compile(r"\b(GH\d{2}-[0-9A-Z]{4,8}|56[0-9]{5}[0-9A-Z]{4}[0-9]{2}|661-\d{4,6}|EB-[A-Z0-9]{6,12})\b", re.I)
+
+
+def manufacturer_refs(title: str, sku: str = "") -> set[str]:
+    codes = {code.upper() for code in _OEM_REF.findall(title)}
+    if _OEM_REF.fullmatch(sku or ""):
+        codes.add(sku.upper())
+    return codes
+
+
+def title_matches_query(title: str, parsed: ParsedQuery, *, matched_ref: str = "", sku: str = "") -> bool:
     """Verify the part category and match an exact model, including explicit compatibility lists."""
     norm_title = normalize_text(title)
     if not norm_title or not parsed.has_device_model:
+        return False
+
+    ref = matched_ref or parsed.lookup_ref
+    if ref and ref not in manufacturer_refs(title, sku):
         return False
 
     # 1. Reject accessory / unrelated part noise
@@ -749,7 +766,18 @@ def title_matches_query(title: str, parsed: ParsedQuery) -> bool:
             return True
         if re.search(rf"\b(?:samsung(?: galaxy)?|galaxy) {re.escape(requested)}\b", cleaned):
             return True
-    return _shared_model_list_matches(title, requested)
+    if _shared_model_list_matches(title, requested):
+        return True
+    if not ref or _EXCLUSION.search(title) or not parsed.forbidden_variants.isdisjoint(cleaned.split()):
+        return False
+    # A confirmed MPN can fill in an omitted network suffix or a model-less
+    # listing. A contradictory model, network or accessory is never rescued.
+    short = re.sub(r" [45]g$", "", requested)
+    if short != requested and not re.search(r"\b[45]g\b", cleaned) and f" {short} " in f" {cleaned} ":
+        return True
+    return not re.search(r"\d", _OEM_REF.sub("", title)) and not re.search(
+        r"\b(?:iphone|galaxy|redmi|poco|ipad|pixel|samsung|xiaomi|huawei|oppo)\b", cleaned
+    )
 
 
 def _samsung_pa(title: str, normalized: str) -> bool:
@@ -1088,13 +1116,11 @@ _NON_BRAND_TOKENS: set[str] = {
 
 # Official manufacturer / supplier part-number regexes (Samsung GH82-..., EB-..., Xiaomi BN/BM/BP..., Desh DS..., Apple APN, EAN-13)
 _PART_REF_REGEXES: list[re.Pattern[str]] = [
-    re.compile(r"\b(GH\d{2}-[0-9A-Z]{4,8})\b", re.IGNORECASE),
-    re.compile(r"\b(EB-[A-Z0-9]{6,12})\b", re.IGNORECASE),
+    _OEM_REF,
     re.compile(r"\b(HB\d{6}[A-Z0-9]{2,4})\b", re.IGNORECASE),
     re.compile(r"\b(B[MNPT][0-9][A-Z0-9]{1,3})\b"),  # Xiaomi battery codes: BN5H, BM5V, BP5E, BT-RN15
     re.compile(r"\b(SM-[A-Z]\d{3}[A-Z0-9]?)\b", re.IGNORECASE),
     re.compile(r"\b(DS\d{4,7})\b", re.IGNORECASE),
-    re.compile(r"\b(661-\d{4,6})\b"),
     re.compile(r"\b(A\d{4})\b"),
     re.compile(r"\b(3\d{12})\b"),  # French EAN-13 barcode (e.g. Tout-Pour-Phone)
 ]

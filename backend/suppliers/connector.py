@@ -137,6 +137,13 @@ def build_candidate_urls(supplier: dict[str, Any], parsed: ParsedQuery) -> list[
         template = TOUT_POUR_PHONE_DOOFINDER_URL
     search_url = _format_search_url(template, parsed.search_terms, parsed.supplier_model)
 
+    if parsed.lookup_ref:
+        ref = parsed.lookup_ref
+        if supplier["id"] == "deshgsm":
+            return [supplier["base_url"].rstrip("/") + "/search/suggest.json?q=" + quote_plus(ref)
+                    + "&resources[type]=product&resources[limit]=10"]
+        return [_format_search_url(template, ref, ref)]
+
     urls: list[str] = []
 
     def _add(u: str) -> None:
@@ -188,13 +195,12 @@ def build_candidate_urls(supplier: dict[str, Any], parsed: ParsedQuery) -> list[
     if supplier["id"] == "utopya" and parsed.device_model.startswith("iphone "):
         _add(f"{base}/apple/iphone/{model_slug}.html")
 
-    # France Access, Tout-Pour-Phone & Doofinder catalogs often title screens "LCD IPHONE 11" (without "ecran"),
-    # so if `s=ecran+iphone+11` yields 0 matching offers, fall back to `s=iphone+11`.
-    if (
-        supplier["id"] in ("france_access", "tout_pour_phone")
-        or supplier.get("platform") == "doofinder"
-    ) and "{query}" in template:
-        _add(template.replace("{query}", quote_plus(parsed.supplier_model)))
+    # Broaden the supplier search only. The original model is still checked
+    # against every product, even when the shop indexes a shorter name.
+    if not parsed.ipad_model and not is_non_apple_plus:
+        model = parsed.supplier_model
+        shorter = re.sub(r" [45]g$", "", model)
+        _add(_format_search_url(template, shorter, shorter))
 
     if parsed.ipad_model:
         _add(_format_search_url(template, parsed.supplier_model, parsed.supplier_model))
@@ -520,6 +526,9 @@ async def fetch_supplier_offers(
         try:
             result = await _fetch_supplier_offers(supplier, parsed, timeout_sec=timeout_sec, demo_mode=demo_mode)
             if result.offers:
+                if parsed.lookup_ref:
+                    for offer in result.offers:
+                        offer["matched_ref"] = parsed.lookup_ref
                 if result.source == "live" and supplier["id"] != "tout_pour_phone":
                     await _check_ambiguous_offers(supplier, parsed, result.offers, deadline)
                 else:
@@ -695,12 +704,16 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
                 )
                 continue
 
-            if st_code < 400 and not detect_bot_challenge(df_body, st_code):
+            if st_code in (403, 429) or detect_bot_challenge(df_body, st_code):
+                return SupplierFetchResult(sid, sname, "blocked", "Requêtes en pause", 0, "live")
+            if st_code >= 500:
+                return SupplierFetchResult(sid, sname, "error", f"HTTP {st_code}", 0, "live")
+            if st_code < 400:
                 df_items, _ = parse_doofinder_json(df_body, supplier["base_url"])
                 for p in df_items:
                     if not p.url or p.url in seen_urls:
                         continue
-                    if not title_matches_query(p.title, parsed):
+                    if not title_matches_query(p.title, parsed, sku=p.sku):
                         continue
                     seen_urls.add(p.url)
                     matched_prods.append(p)
@@ -925,6 +938,8 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
             mobilax_queries.append(re.sub(r"\s+plus\b", "+", parsed.search_terms))
         if parsed.device_model not in mobilax_queries:
             mobilax_queries.append(parsed.device_model)
+        if parsed.lookup_ref:
+            mobilax_queries = [parsed.lookup_ref]
         candidate_urls = [
             f"https://apiv2.mobilax.fr/v1.0/catalogs/web/products?search={quote(q_str, safe='')}&id_lang=1{cid_param}&no_log=true&limit=40"
             for q_str in mobilax_queries[:3]
@@ -956,7 +971,7 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
             if not is_plausible_part_price(price_ht, parsed.part_category):
                 continue
             key = (product.sku, product.title, product.url)
-            if key not in matches and title_matches_query(product.title, parsed):
+            if key not in matches and title_matches_query(product.title, parsed, sku=product.sku):
                 matches[key] = (product, price_ht)
 
     auth_needed = False
@@ -1203,6 +1218,8 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
 
             elapsed = int((time.perf_counter() - t0) * 1000)
 
+            if status_code >= 500:
+                return SupplierFetchResult(sid, sname, "error", f"HTTP {status_code}", elapsed, "live")
             if status_code == 404 or status_code == 410:
                 # Direct collection slug didn't exist for this model — fall through to search URL
                 continue
@@ -1317,6 +1334,7 @@ async def _fetch_supplier_offers(supplier, parsed, *, timeout_sec, demo_mode) ->
                 "product_url": prod.url,
                 "sku": prod.sku,
                 "price_ht": normalized_ht,
+                "price_ttc": prod.price_ht if is_ttc else None,
                 "quality_badge": prod.quality_badge,
                 "in_stock": prod.in_stock,
                 "quality_tier": tier,

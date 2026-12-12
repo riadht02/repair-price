@@ -943,6 +943,12 @@ class TestRepairPriceCore(unittest.TestCase):
             stop_event.set()
             t.join(timeout=10.0)
             self.assertFalse(t.is_alive())
+            # On Windows the temporary directory cannot be removed while
+            # the process-wide logger still holds its test log open.
+            for handler in list(sup.logger.handlers):
+                if getattr(handler, "baseFilename", None) == str(sup.log_file.absolute()):
+                    sup.logger.removeHandler(handler)
+                    handler.close()
 
     def test_part_brand_and_reference_extraction(self) -> None:
         from backend.classifier import extract_part_metadata

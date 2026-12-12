@@ -31,7 +31,8 @@ class PricingConsistencyTests(unittest.TestCase):
         for entry, oled, original, stock, expected in [
             (7.70, 7.94, 15, True, "original"), (18, 10, 100, True, "oled_compatible"),
             (7.70, 7.94, 100, True, "premier_prix"), (7.70, 15, 100, False, "premier_prix"),
-            (7.70, 7.94, 15, False, "oled_compatible"),
+            # A sold-out original no longer discounts the OLED to enforce a price gap.
+            (7.70, 7.94, 15, False, "premier_prix"),
         ]:
             with self.subTest(entry=entry, oled=oled, original=original, stock=stock):
                 tiers = self.quote(("premier_prix", entry), ("oled_compatible", oled), ("original", original, stock))
@@ -39,6 +40,27 @@ class PricingConsistencyTests(unittest.TestCase):
         for tiers in (self.quote(("oled_compatible", 7.94)),
                       self.quote(("premier_prix", 7.7), ("oled_compatible", 8), shipping=100)):
             self.assertFalse(any(t["recommended"] for t in tiers))
+
+    def test_stock_only_ttc_and_no_price_for_sold_out_tiers(self):
+        offers = [dict(supplier_id=shop, product_title="Écran Redmi Note 17 Pro 5G", price_ht=price, in_stock=stock, quality_tier="original")
+                  for shop, price, stock in [("A", 48.99, True), ("A", 59.99, True), ("B", 54.31, False),
+                                             ("C", 58.90, True), ("D", 80, True)]]
+        offers.append(dict(supplier_id="E", price_ht=200, in_stock=False, quality_tier="premier_prix"))
+        sold, current = aggregate_tiers(offers, "ecran", db.DEFAULT_PRICING_RULES)
+        self.assertEqual((sold["offer_count"], sold["median_supplier_ttc"], sold["client_price_ttc"]), (1, None, None))
+        self.assertFalse(sold["recommended"])
+        self.assertEqual((current["supplier_count"], current["in_stock_supplier_count"]), (4, 3))
+        self.assertEqual((current["median_supplier_ttc"], current["client_price_ttc"]), (70.68, 95))
+        self.assertEqual((current["min_supplier_ttc"], current["max_supplier_ttc"]), (58.79, 96))
+        self.assertEqual(current["cost_ttc"], 70.68)
+        self.assertEqual(current["offer_count"], 5)
+
+    def test_use_original_ttc_without_round_trip_or_double_tax(self):
+        offers = [dict(supplier_id="A", product_title="Écran A", price_ht=20.03, price_ttc=24.03, quality_tier="original"),
+                  dict(supplier_id="B", product_title="Écran B", price_ht=20.10, quality_tier="original")]
+        t, = aggregate_tiers(offers, "ecran", db.DEFAULT_PRICING_RULES)
+        self.assertEqual([o["price_ttc"] for o in t["offers"]], [24.03, 24.12])
+        self.assertEqual(t["cost_ttc"], 24.08)
 
     def test_history_is_coherent_without_recommendation(self):
         tiers = self.quote(("oled_compatible", 7.94), ("original", 14.75))

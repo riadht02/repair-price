@@ -1,9 +1,10 @@
-"""Pricing calculation engine: median HT aggregation -> TTC customer quote with editable rules."""
+"""Pricing calculation engine: median TTC aggregation -> TTC customer quote with editable rules."""
 
 from __future__ import annotations
 
 import math
 import statistics
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 from backend.classifier import get_quality_meta
@@ -13,6 +14,14 @@ from backend.product_quality import COMPATIBLE_ENTRY
 MIN_REPAIR_TTC = 40.0
 TIER_GAP_TTC = 5.0
 QUALITY_STEP = 0.20
+
+
+def money(value: float) -> float:
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def purchase_ttc(ht: float, tva_rate: float) -> float:
+    return money(Decimal(str(ht)) * (1 + Decimal(str(tva_rate)) / 100))
 
 
 def _price_bound(amount: float, mode: str, *, up: bool) -> float:
@@ -35,7 +44,7 @@ def _set_price(item: dict[str, Any], price: float) -> None:
 
 def finalize_tiers(tiers: list[dict[str, Any]]) -> None:
     """Reconcile sorted quotes, preserving purchase medians, margin floors and rounding."""
-    priced = [t for t in tiers if t["quality_tier"] != "a_verifier"]
+    priced = [t for t in tiers if t["quality_tier"] != "a_verifier" and not t.get("unavailable")]
     # First use any room above the cheaper grade's minimum. Only then raise the
     # next grade if the gap still cannot be met. No supplier price is changed.
     for i in range(len(priced) - 2, -1, -1):
@@ -82,13 +91,10 @@ def select_rule(
     rules: list[dict[str, Any]],
     part_category: str,
     quality_tier: str,
-    median_ht: float,
+    median_ttc: float,
+    tva_rate: float = 20.0,
 ) -> dict[str, Any]:
-    """Select the most specific pricing rule matching part category, quality tier, and HT price."""
-    # Priority:
-    # 1. Exact part_category + exact quality_tier + HT bracket
-    # 2. Exact part_category + 'all' + HT bracket
-    # 3. 'autre' + 'all' + HT bracket
+    """Convert existing HT brackets to TTC without changing configured margins."""
     ordered = sorted(rules, key=lambda r: (r.get("sort_order", 100), r.get("id", 0)))
 
     categories = [
@@ -102,7 +108,7 @@ def select_rule(
     for want_cat, want_qual in categories:
         for rule in ordered:
             if rule["part_category"] == want_cat and rule["quality_tier"] == want_qual:
-                if float(rule["min_ht"]) <= median_ht <= float(rule["max_ht"]):
+                if purchase_ttc(rule["min_ht"], tva_rate) <= median_ttc <= purchase_ttc(rule["max_ht"], tva_rate):
                     return rule
 
     return {
@@ -126,11 +132,11 @@ def calculate_customer_price(
     tva_rate: float = 20.0,
     shipping_fee_ht: float = 0.0,
     warranty_reserve_pct: float = 0.0,
+    *, supplier_ttc: float | None = None,
 ) -> dict[str, Any]:
     """Compute customer TTC price, gross margin, and real net margin (after shipping & SAV reserve)."""
-    rule = select_rule(rules, part_category, quality_tier, supplier_ht)
-    tva_factor = (1.0 + tva_rate / 100.0) if rule.get("apply_tva", True) else 1.0
-    cost_ttc = round(supplier_ht * tva_factor, 2)
+    cost_ttc = money(supplier_ttc) if supplier_ttc is not None else purchase_ttc(supplier_ht, tva_rate)
+    rule = select_rule(rules, part_category, quality_tier, cost_ttc, tva_rate)
 
     raw_client = cost_ttc * float(rule.get("multiplier", 1.0)) + float(
         rule.get("fixed_labor", 30.0)
@@ -158,7 +164,7 @@ def calculate_customer_price(
         "shipping_ttc": shipping_ttc,
         "warranty_reserve_eur": warranty_reserve_eur,
         "warranty_reserve_pct": eff_reserve_pct,
-        "tva_rate": tva_rate if rule.get("apply_tva", True) else 0.0,
+        "tva_rate": tva_rate,
         "rule_id": rule.get("id"),
         "rule_label": rule.get("label", "Règle par défaut"),
         "rounding_mode": mode,
@@ -170,20 +176,24 @@ def calculate_customer_price(
 def compute_price_trend(
     current_median_ht: float,
     baseline: dict[str, Any] | None,
+    current_ttc: float | None = None,
+    tva_rate: float = 20.0,
 ) -> dict[str, Any] | None:
-    """Compare current median HT against 30-day historical baseline to produce a price variation alert."""
+    """Compare current median TTC against 30-day historical baseline to produce a price variation alert."""
     if not baseline:
         return None
     base_ht = float(baseline.get("baseline_ht") or 0.0)
     if base_ht <= 0:
         return None
     delta_ht = round(current_median_ht - base_ht, 2)
-    delta_pct = round((delta_ht / base_ht) * 100.0, 1)
+    base_ttc = baseline.get("baseline_ttc") or purchase_ttc(base_ht, tva_rate)
+    delta_ttc = money((current_ttc or purchase_ttc(current_median_ht, tva_rate)) - base_ttc)
+    delta_pct = round(delta_ttc / base_ttc * 100.0, 1)
 
-    if delta_pct <= -5.0 and abs(delta_ht) >= 0.8:
+    if delta_pct <= -5.0 and abs(delta_ttc) >= purchase_ttc(0.8, tva_rate):
         direction = "down"
         alert = True
-    elif delta_pct >= 5.0 and abs(delta_ht) >= 0.8:
+    elif delta_pct >= 5.0 and abs(delta_ttc) >= purchase_ttc(0.8, tva_rate):
         direction = "up"
         alert = True
     else:
@@ -191,6 +201,8 @@ def compute_price_trend(
         alert = False
 
     return {
+        "baseline_ttc": base_ttc,
+        "delta_ttc": delta_ttc,
         "baseline_ht": round(base_ht, 2),
         "baseline_day": str(baseline.get("baseline_day") or ""),
         "delta_ht": delta_ht,
@@ -238,6 +250,8 @@ def aggregate_tiers(
             brand_label, brand_known = "Dalle d’origine", True
         offer = {
             **offer,
+            "price_ttc": money(offer["price_ttc"]) if offer.get("price_ttc") is not None
+                         else purchase_ttc(offer["price_ht"], tva_rate),
             "part_brand": brand_label,
             "part_brand_known": brand_known,
             "part_specs": p_specs,
@@ -248,45 +262,36 @@ def aggregate_tiers(
 
     tiers_out: list[dict[str, Any]] = []
     for tier_key, tier_offers in grouped.items():
-        # Sort offers inside tier by price_ht ascending
-        sorted_offers = sorted(tier_offers, key=lambda o: float(o["price_ht"]))
+        sorted_offers = sorted(tier_offers, key=lambda o: o["price_ttc"])
+        stocked = [o for o in sorted_offers if o.get("in_stock", True)]
+        # Out-of-stock listings cannot move the outlier threshold or a quote.
+        if len(stocked) >= 3:
+            raw_med = statistics.median(o["price_ttc"] for o in stocked)
+            if raw_med >= purchase_ttc(25.0, tva_rate):
+                sorted_offers = [o for o in sorted_offers
+                                 if not o.get("in_stock", True) or o["price_ttc"] >= raw_med * 0.28]
 
-        # Statistical low-outlier guard: if >= 3 offers exist and median >= 25 EUR,
-        # drop suspicious ultra-cheap outliers (< 28% of tier median, e.g. a 5 EUR accessory among 120 EUR screens).
-        if len(sorted_offers) >= 3:
-            raw_prices = [float(o["price_ht"]) for o in sorted_offers]
-            raw_med = float(statistics.median(raw_prices))
-            if raw_med >= 25.0:
-                min_valid = raw_med * 0.28
-                cleaned_offers = [o for o in sorted_offers if float(o["price_ht"]) >= min_valid]
-                if cleaned_offers:
-                    sorted_offers = cleaned_offers
-
-        # Compute median using one representative (lowest in-stock if available, else lowest overall) per supplier
-        # so a supplier with 5 color variants doesn't skew the cross-supplier median.
-        per_supplier_best: dict[str, float] = {}
+        per_supplier_best = {}
         for o in sorted_offers:
-            if o.get("in_stock", True) and o["supplier_id"] not in per_supplier_best:
-                per_supplier_best[o["supplier_id"]] = float(o["price_ht"])
-        for o in sorted_offers:
-            sid = o["supplier_id"]
-            if sid not in per_supplier_best:
-                per_supplier_best[sid] = float(o["price_ht"])
+            if o.get("in_stock", True):
+                per_supplier_best.setdefault(o["supplier_id"], o)
 
-        rep_prices = list(per_supplier_best.values())
-        median_ht = round(float(statistics.median(rep_prices)), 2)
-        min_ht = round(min(rep_prices), 2)
-        max_ht = round(max(rep_prices), 2)
-
+        reps = list(per_supplier_best.values())
+        values = [o["price_ttc"] for o in reps]
+        median_ttc = money(statistics.median(round(x * 100) for x in values) / 100) if reps else None
+        # Retain HT fields for older API consumers and the historical data.
+        ht_values = [float(o["price_ht"]) for o in reps]
+        median_ht = money(statistics.median(ht_values)) if reps else None
         calc = calculate_customer_price(
             supplier_ht=median_ht,
+            supplier_ttc=median_ttc,
             part_category=part_category,
             quality_tier=tier_key,
             rules=rules,
             tva_rate=tva_rate,
             shipping_fee_ht=shipping_fee_ht,
             warranty_reserve_pct=warranty_reserve_pct,
-        )
+        ) if reps else {}
         meta = get_quality_meta(part_category, tier_key)
         if part_category == "ecran" and tier_key == "premier_prix" and any(
             o.get("quality_info", {}).get("unspecified_panel") for o in sorted_offers
@@ -318,7 +323,7 @@ def aggregate_tiers(
             key=lambda x: (not x["known"], -x["count"], x["name"]),
         )
 
-        trend = compute_price_trend(median_ht, (price_trends or {}).get(tier_key))
+        trend = compute_price_trend(median_ht, (price_trends or {}).get(tier_key), median_ttc, tva_rate) if reps else None
 
         tiers_out.append(
             {
@@ -329,22 +334,19 @@ def aggregate_tiers(
                 "description": meta["description"],
                 "rank": meta["rank"],
                 "median_supplier_ht": median_ht,
-                "min_supplier_ht": min_ht,
-                "max_supplier_ht": max_ht,
-                "cost_ttc": calc["cost_ttc"],
-                "minimum_price_ttc": calc["minimum_price_ttc"],
-                "rounding_mode": calc["rounding_mode"],
-                "rule_price_ttc": calc["rule_price_ttc"],
-                "client_price_ttc": calc["client_price_ttc"],
-                "margin_ttc": calc["margin_ttc"],
-                "shipping_ttc": calc["shipping_ttc"],
-                "warranty_reserve_eur": calc["warranty_reserve_eur"],
-                "warranty_reserve_pct": calc["warranty_reserve_pct"],
-                "net_margin_ttc": calc["net_margin_ttc"],
-                "net_margin_pct": calc["net_margin_pct"],
+                "min_supplier_ht": min(ht_values, default=None),
+                "max_supplier_ht": max(ht_values, default=None),
+                "median_supplier_ttc": median_ttc,
+                "min_supplier_ttc": min(values, default=None),
+                "max_supplier_ttc": max(values, default=None),
+                "unavailable": not reps,
+                "recommended": False,
+                "client_price_ttc": None,
+                "cost_ttc": None,
+                **calc,
                 "price_trend": trend,
-                "rule_label": calc["rule_label"],
-                "supplier_count": len(per_supplier_best),
+                "supplier_count": len({o["supplier_id"] for o in sorted_offers}),
+                "in_stock_supplier_count": len(reps),
                 "offer_count": len(sorted_offers),
                 "in_stock_count": in_stock_count,
                 "brands": brands_summary,
@@ -352,6 +354,6 @@ def aggregate_tiers(
             }
         )
 
-    tiers_out.sort(key=lambda t: (int(t["rank"]), float(t["client_price_ttc"])))
+    tiers_out.sort(key=lambda t: (int(t["rank"]), float(t["client_price_ttc"] or 0)))
     finalize_tiers(tiers_out)
     return tiers_out
